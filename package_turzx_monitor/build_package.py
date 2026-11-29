@@ -31,7 +31,7 @@ PKG_STAGE_DIR = BUILD_DIR / "pkg_stage"
 USB_ROOT_DIR = BUILD_DIR / "usb_root"
 
 OUTER_ZIP_PATH = REPO_ROOT / "HKG_5W_TurzxMonitor_USB.zip"
-MONITOR_VERSION = "1.5.19"
+MONITOR_VERSION = "1.5.20"
 
 PUBLIC_SANS_FONTS = {
     "PublicSans-Bold.ttf": "https://fonts.gstatic.com/s/publicsans/v21/ijwGs572Xtc6ZYQws9YVwllKVG8qX1oyOymu8Z65ww.ttf",
@@ -381,34 +381,38 @@ def build_shortcut_apk(javac: str, d8: str) -> Path:
         zinfo.compress_type = zipfile.ZIP_DEFLATED
         zf.writestr(zinfo, dex_bytes)
 
-    keystore = BUILD_DIR / "shortcut_sign.p12"
-    if keystore.exists():
-        keystore.unlink()
-    subprocess.run(
-        [
-            keytool,
-            "-genkeypair",
-            "-storetype",
-            "PKCS12",
-            "-keystore",
-            str(keystore),
-            "-storepass",
-            "android",
-            "-keypass",
-            "android",
-            "-alias",
-            "hkgturzx",
-            "-keyalg",
-            "RSA",
-            "-keysize",
-            "2048",
-            "-validity",
-            "10000",
-            "-dname",
-            "CN=HKGTurzxMonitor,O=HKG,C=KR",
-        ],
-        check=True,
-    )
+    keystore_env = os.environ.get("HKG_SHORTCUT_KEYSTORE", "").strip()
+    keystore = Path(keystore_env) if keystore_env else (Path.home() / ".hkg_turzxmonitor_shortcut.p12")
+    keystore.parent.mkdir(parents=True, exist_ok=True)
+    if not keystore.exists():
+        subprocess.run(
+            [
+                keytool,
+                "-genkeypair",
+                "-storetype",
+                "PKCS12",
+                "-keystore",
+                str(keystore),
+                "-storepass",
+                "android",
+                "-keypass",
+                "android",
+                "-alias",
+                "hkgturzx",
+                "-keyalg",
+                "RSA",
+                "-keysize",
+                "2048",
+                "-validity",
+                "10000",
+                "-dname",
+                "CN=HKGTurzxMonitor,O=HKG,C=KR",
+            ],
+            check=True,
+        )
+        print(f"Generated persistent shortcut keystore: {keystore}")
+    else:
+        print(f"Reusing persistent shortcut keystore: {keystore}")
 
     signed_apk = BUILD_DIR / "HkgTurzxShortcut.apk"
     subprocess.run(

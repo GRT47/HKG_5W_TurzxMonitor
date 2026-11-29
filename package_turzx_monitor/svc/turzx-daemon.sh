@@ -313,6 +313,7 @@ sync_logs_to_usb() {
             [ -f "$LOG_FILE" ] && cp -f "$LOG_FILE" "$usb_log_dir/hkg_turzxmonitor.log" 2>/dev/null
             [ -f "${LOG_FILE}.old" ] && cp -f "${LOG_FILE}.old" "$usb_log_dir/hkg_turzxmonitor.log.old" 2>/dev/null
             [ -f "$DEBUG_FILE" ] && cp -f "$DEBUG_FILE" "$usb_log_dir/HKG_TurzxMonitor_Debug.txt" 2>/dev/null
+            [ -f "/dev/hkg_tmp/hkg_turzxmonitor_hmgapi.log" ] && cp -f "/dev/hkg_tmp/hkg_turzxmonitor_hmgapi.log" "$usb_log_dir/hkg_turzxmonitor_hmgapi.log" 2>/dev/null
             if [ -x "/system/bin/busybox" ]; then
                 dmesg 2>/dev/null | /system/bin/busybox grep -iE "(usb|1cbe|turzx|rndis|xhci|ehci)" | /system/bin/busybox tail -n 120 > "$usb_log_dir/dmesg_usb.txt" 2>/dev/null
             else

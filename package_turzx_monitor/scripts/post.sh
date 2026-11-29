@@ -101,12 +101,6 @@ if [ -f "/system/framework/hmgapi-hook.jar" ] && [ -d "/data/hmgapi" ] && [ -d "
 
     CLASSPATH=/system/framework/hmgapi-hook.jar /system/bin/app_process /system/bin hmgapi.engine.Signing sign "$STAGE_MOD" "$MOD_KEY" >>"$HMG_LOG" 2>&1
 
-    case "$(pm path com.hkg.turzxmonitor.app 2>/dev/null)" in
-        package:*)
-            pm uninstall com.hkg.turzxmonitor.app >>"$HMG_LOG" 2>&1
-            ;;
-    esac
-
     if ! CLASSPATH=/system/framework/hmgapi-hook.jar /system/bin/app_process /system/bin hmgapi.engine.Engine install "$STAGE_MOD" --from-nemesis --force >>"$HMG_LOG" 2>&1; then
         CLASSPATH=/system/framework/hmgapi-hook.jar /system/bin/app_process /system/bin hmgapi.engine.Engine remove hkg-turzxmonitor --from-nemesis >>"$HMG_LOG" 2>&1
         CLASSPATH=/system/framework/hmgapi-hook.jar /system/bin/app_process /system/bin hmgapi.engine.Engine install "$STAGE_MOD" --from-nemesis --force >>"$HMG_LOG" 2>&1
@@ -115,9 +109,57 @@ if [ -f "/system/framework/hmgapi-hook.jar" ] && [ -d "/data/hmgapi" ] && [ -d "
     if [ -x /system/bin/hmgapid ]; then
         /system/bin/hmgapid engine apply >>"$HMG_LOG" 2>&1
     else
-        CLASSPATH=/system/framework/hmgapi-hook.jar /system/bin/app_process /system/bin hmgapi.engine.Engine apps >>"$HMG_LOG" 2>&1
         CLASSPATH=/system/framework/hmgapi-hook.jar /system/bin/app_process /system/bin hmgapi.engine.Engine publish-state >>"$HMG_LOG" 2>&1
     fi
+
+    run_engine_apps() {
+        if [ -x /system/bin/hmgapid ]; then
+            if out_h="$(/system/bin/hmgapid engine apps 2>&1)"; then
+                case "$out_h" in
+                    *usage:*|*unknown*) ;;
+                    *) printf '%s\n' "$out_h"; return 0 ;;
+                esac
+            fi
+        fi
+        CLASSPATH=/system/framework/hmgapi-hook.jar /system/bin/app_process /system/bin hmgapi.engine.Engine apps 2>&1
+    }
+    apps_out="$(run_engine_apps)"
+    printf '%s\n' "$apps_out" >>"$HMG_LOG" 2>/dev/null
+    case "$apps_out" in
+        *"already running"*|*"waiting for Android"*) sleep 2 ;;
+    esac
+    need_reinstall=0
+    case "$(pm path com.hkg.turzxmonitor.app 2>/dev/null)" in
+        package:*) ;;
+        *) need_reinstall=1 ;;
+    esac
+    case "$apps_out" in
+        *"didn't install:"*|*"INCONSISTENT_CERTIFICATES"*|*"UPDATE_INCOMPATIBLE"*|*"already installed some other way"*)
+            need_reinstall=1
+            ;;
+    esac
+    if [ "$need_reinstall" = "1" ]; then
+        case "$(pm path com.hkg.turzxmonitor.app 2>/dev/null)" in
+            package:*)
+                pm uninstall com.hkg.turzxmonitor.app >>"$HMG_LOG" 2>&1
+                ;;
+        esac
+        apps_out2="$(run_engine_apps)"
+        printf '%s\n' "$apps_out2" >>"$HMG_LOG" 2>/dev/null
+    fi
+    case "$(pm path com.hkg.turzxmonitor.app 2>/dev/null)" in
+        package:*) ;;
+        *)
+            if [ -f "/data/hmgapi/mods/hkg-turzxmonitor/HkgTurzxShortcut.apk" ]; then
+                cp -f "/data/hmgapi/mods/hkg-turzxmonitor/HkgTurzxShortcut.apk" "/dev/hkg_tmp/HkgTurzxShortcut.apk" 2>/dev/null
+                chmod 644 "/dev/hkg_tmp/HkgTurzxShortcut.apk" 2>/dev/null
+                /system/bin/setprop sys.boot_completed 0 >/dev/null 2>&1
+                pm install -r "/dev/hkg_tmp/HkgTurzxShortcut.apk" >>"$HMG_LOG" 2>&1
+                /system/bin/setprop sys.boot_completed 1 >/dev/null 2>&1
+                rm -f "/dev/hkg_tmp/HkgTurzxShortcut.apk" 2>/dev/null
+            fi
+            ;;
+    esac
     rm -rf "$STAGE_ROOT" 2>/dev/null
 fi
 

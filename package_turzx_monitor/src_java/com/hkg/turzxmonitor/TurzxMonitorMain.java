@@ -73,7 +73,7 @@ import javax.net.ssl.X509TrustManager;
  */
 public class TurzxMonitorMain {
 
-    public static final String MONITOR_VERSION = "1.5.19";
+    public static final String MONITOR_VERSION = "1.5.20";
     // v1.5.14: 4MB -> 12MB. Clients <= 1.5.13 still stop at 4MB, so build_package.py keeps the b64 below that.
     static final int OTA_JAR_B64_MAX_BYTES = 12 * 1024 * 1024;
     public static final int POWERTRAIN_AUTO = 0;
@@ -14057,34 +14057,39 @@ public class TurzxMonitorMain {
             return false;
         }
 
-        /** Fast pure-Java check: true iff HMG-API mod files, signatures, and runtime registrations match bundled assets. */
-        static boolean isModUpToDate(File modDir, File appsTxt, File servicesTxt, File packagesList, byte[][] bundled) {
+        /** Pure-Java status diagnostic: "ok" iff HMG-API mod files, signatures, and runtime registrations match bundled assets. */
+        static String diagModStatus(File modDir, File appsTxt, File servicesTxt, File packagesList, byte[][] bundled) {
             if (modDir == null || !modDir.isDirectory() || bundled == null || bundled.length != MOD_REL_PATHS.length) {
-                return false;
+                return "missing:modDir";
             }
             if (!new File(modDir, "META-HMGAPI/signature").isFile()
                     || !new File(modDir, "META-HMGAPI/manifest.json").isFile()) {
-                return false;
+                return "missing:signature";
             }
             for (int i = 0; i < MOD_REL_PATHS.length; i++) {
-                if (bundled[i] == null || bundled[i].length == 0) return false;
+                if (bundled[i] == null || bundled[i].length == 0) return "missing:bundled";
                 File f = new File(modDir, MOD_REL_PATHS[i]);
-                if (!f.isFile()) return false;
+                if (!f.isFile()) return "missing:" + MOD_REL_PATHS[i];
                 String expectedSha = sha256Hex(bundled[i]);
                 String actualSha = sha256File(f);
                 if (expectedSha.isEmpty() || !expectedSha.equalsIgnoreCase(actualSha)) {
-                    return false;
+                    return "mismatch:" + MOD_REL_PATHS[i];
                 }
             }
             if (new File(modDir, ".disabled").isFile()) {
-                return true;
+                return "ok";
             }
-            if (!hasLine(appsTxt, SHORTCUT_PKG + " " + MOD_ID, true)) return false;
-            if (!hasLine(servicesTxt, MOD_ID + " open-ui ", false)) return false;
+            if (!hasLine(appsTxt, SHORTCUT_PKG + " " + MOD_ID, true)) return "missing:apps.txt";
+            if (!hasLine(servicesTxt, MOD_ID + " open-ui ", false)) return "missing:services.txt";
             if (packagesList != null && packagesList.isFile() && !hasLine(packagesList, SHORTCUT_PKG + " ", false)) {
-                return false;
+                return "missing:packages.list";
             }
-            return true;
+            return "ok";
+        }
+
+        /** Fast pure-Java check: true iff HMG-API mod files, signatures, and runtime registrations match bundled assets. */
+        static boolean isModUpToDate(File modDir, File appsTxt, File servicesTxt, File packagesList, byte[][] bundled) {
+            return "ok".equals(diagModStatus(modDir, appsTxt, servicesTxt, packagesList, bundled));
         }
 
         private static void writeModTree(File dstDir, byte[][] bundled) throws Exception {
@@ -14143,7 +14148,7 @@ public class TurzxMonitorMain {
             }
         }
 
-        private static String buildSyncScript(String stageModPath) {
+        static String buildSyncScript(String stageModPath) {
             return "#!/system/bin/sh\n"
                     + "export PATH=/data/nemesis/bin:/sbin:/vendor/bin:/system/sbin:/system/bin:/system/xbin\n"
                     + "export LD_LIBRARY_PATH=/vendor/lib:/system/lib\n"
@@ -14166,11 +14171,6 @@ public class TurzxMonitorMain {
                     + "    CLASSPATH=/system/framework/hmgapi-hook.jar /system/bin/app_process /system/bin hmgapi.engine.Signing keygen \"$MOD_KEY\" >>\"$HMG_LOG\" 2>&1\n"
                     + "fi\n"
                     + "CLASSPATH=/system/framework/hmgapi-hook.jar /system/bin/app_process /system/bin hmgapi.engine.Signing sign \"$STAGE_MOD\" \"$MOD_KEY\" >>\"$HMG_LOG\" 2>&1 || exit 2\n"
-                    + "case \"$(pm path " + SHORTCUT_PKG + " 2>/dev/null)\" in\n"
-                    + "    package:*)\n"
-                    + "        pm uninstall " + SHORTCUT_PKG + " >>\"$HMG_LOG\" 2>&1\n"
-                    + "        ;;\n"
-                    + "esac\n"
                     + "if ! CLASSPATH=/system/framework/hmgapi-hook.jar /system/bin/app_process /system/bin hmgapi.engine.Engine install \"$STAGE_MOD\" --from-nemesis --force >>\"$HMG_LOG\" 2>&1; then\n"
                     + "    CLASSPATH=/system/framework/hmgapi-hook.jar /system/bin/app_process /system/bin hmgapi.engine.Engine remove " + MOD_ID + " --from-nemesis >>\"$HMG_LOG\" 2>&1\n"
                     + "    CLASSPATH=/system/framework/hmgapi-hook.jar /system/bin/app_process /system/bin hmgapi.engine.Engine install \"$STAGE_MOD\" --from-nemesis --force >>\"$HMG_LOG\" 2>&1 || exit 3\n"
@@ -14178,9 +14178,56 @@ public class TurzxMonitorMain {
                     + "if [ -x /system/bin/hmgapid ]; then\n"
                     + "    /system/bin/hmgapid engine apply >>\"$HMG_LOG\" 2>&1 || exit 4\n"
                     + "else\n"
-                    + "    CLASSPATH=/system/framework/hmgapi-hook.jar /system/bin/app_process /system/bin hmgapi.engine.Engine apps >>\"$HMG_LOG\" 2>&1\n"
                     + "    CLASSPATH=/system/framework/hmgapi-hook.jar /system/bin/app_process /system/bin hmgapi.engine.Engine publish-state >>\"$HMG_LOG\" 2>&1\n"
                     + "fi\n"
+                    + "run_engine_apps() {\n"
+                    + "    if [ -x /system/bin/hmgapid ]; then\n"
+                    + "        if out_h=\"$(/system/bin/hmgapid engine apps 2>&1)\"; then\n"
+                    + "            case \"$out_h\" in\n"
+                    + "                *usage:*|*unknown*) ;;\n"
+                    + "                *) printf '%s\\n' \"$out_h\"; return 0 ;;\n"
+                    + "            esac\n"
+                    + "        fi\n"
+                    + "    fi\n"
+                    + "    CLASSPATH=/system/framework/hmgapi-hook.jar /system/bin/app_process /system/bin hmgapi.engine.Engine apps 2>&1\n"
+                    + "}\n"
+                    + "apps_out=\"$(run_engine_apps)\"\n"
+                    + "printf '%s\\n' \"$apps_out\" >>\"$HMG_LOG\" 2>/dev/null\n"
+                    + "case \"$apps_out\" in\n"
+                    + "    *\"already running\"*|*\"waiting for Android\"*) sleep 2 ;;\n"
+                    + "esac\n"
+                    + "need_reinstall=0\n"
+                    + "case \"$(pm path " + SHORTCUT_PKG + " 2>/dev/null)\" in\n"
+                    + "    package:*) ;;\n"
+                    + "    *) need_reinstall=1 ;;\n"
+                    + "esac\n"
+                    + "case \"$apps_out\" in\n"
+                    + "    *\"didn't install:\"*|*\"INCONSISTENT_CERTIFICATES\"*|*\"UPDATE_INCOMPATIBLE\"*|*\"already installed some other way\"*)\n"
+                    + "        need_reinstall=1\n"
+                    + "        ;;\n"
+                    + "esac\n"
+                    + "if [ \"$need_reinstall\" = \"1\" ]; then\n"
+                    + "    case \"$(pm path " + SHORTCUT_PKG + " 2>/dev/null)\" in\n"
+                    + "        package:*)\n"
+                    + "            pm uninstall " + SHORTCUT_PKG + " >>\"$HMG_LOG\" 2>&1\n"
+                    + "            ;;\n"
+                    + "    esac\n"
+                    + "    apps_out2=\"$(run_engine_apps)\"\n"
+                    + "    printf '%s\\n' \"$apps_out2\" >>\"$HMG_LOG\" 2>/dev/null\n"
+                    + "fi\n"
+                    + "case \"$(pm path " + SHORTCUT_PKG + " 2>/dev/null)\" in\n"
+                    + "    package:*) ;;\n"
+                    + "    *)\n"
+                    + "        if [ -f \"" + MOD_ROOT + "/HkgTurzxShortcut.apk\" ]; then\n"
+                    + "            cp -f \"" + MOD_ROOT + "/HkgTurzxShortcut.apk\" \"" + RAMDISK_TMP_DIR + "/HkgTurzxShortcut.apk\" 2>/dev/null\n"
+                    + "            chmod 644 \"" + RAMDISK_TMP_DIR + "/HkgTurzxShortcut.apk\" 2>/dev/null\n"
+                    + "            /system/bin/setprop sys.boot_completed 0 >/dev/null 2>&1\n"
+                    + "            pm install -r \"" + RAMDISK_TMP_DIR + "/HkgTurzxShortcut.apk\" >>\"$HMG_LOG\" 2>&1\n"
+                    + "            /system/bin/setprop sys.boot_completed 1 >/dev/null 2>&1\n"
+                    + "            rm -f \"" + RAMDISK_TMP_DIR + "/HkgTurzxShortcut.apk\" 2>/dev/null\n"
+                    + "        fi\n"
+                    + "        ;;\n"
+                    + "esac\n"
                     + "exit 0\n";
         }
 
@@ -14230,9 +14277,10 @@ public class TurzxMonitorMain {
 
                             Process p = Runtime.getRuntime().exec(new String[]{"/system/bin/sh", scriptFile.getAbsolutePath()});
                             int rc = p.waitFor();
-                            boolean ok = (rc == 0) && isModUpToDate(modDir, appsTxt, servicesTxt, packagesList, bundled);
+                            String status = diagModStatus(modDir, appsTxt, servicesTxt, packagesList, bundled);
+                            boolean ok = (rc == 0) && "ok".equals(status);
                             DebugManager.logEvent("HMGAPI", "OTA shortcut sync rc=" + rc + " synced=" + ok
-                                    + " (see " + LOG_PATH + ")");
+                                    + " status=" + status + " (see " + LOG_PATH + ")");
                             if (ok && TurzxOverlayController.isDashboardVisible()) {
                                 TurzxOverlayController.showBannerMessage("✅ 앱 목록 바로가기(TURZX 모니터) 등록 완료 · 재부팅 후 표시", 6000L);
                             }
@@ -18965,16 +19013,19 @@ public class TurzxMonitorMain {
                 writeBytesNoSync(servicesTxt, "hkg-turzxmonitor open-ui root manual no script bin/open-ui.sh -\n".getBytes(UTF8));
                 writeBytesNoSync(pkgList, "com.hkg.turzxmonitor.app 10207 0 /data/data/com.hkg.turzxmonitor.app default none\n".getBytes(UTF8));
 
-                assertTrue(HmgApiShortcutSync.isModUpToDate(modDir, appsTxt, servicesTxt, pkgList, bundled),
+                assertTrue("ok".equals(HmgApiShortcutSync.diagModStatus(modDir, appsTxt, servicesTxt, pkgList, bundled))
+                        && HmgApiShortcutSync.isModUpToDate(modDir, appsTxt, servicesTxt, pkgList, bundled),
                         "hmgapi: matching files & state up-to-date");
 
                 writeBytesNoSync(pkgList, "com.other.app 10001 0 /data/data/com.other.app default none\n".getBytes(UTF8));
-                assertTrue(!HmgApiShortcutSync.isModUpToDate(modDir, appsTxt, servicesTxt, pkgList, bundled),
+                assertTrue("missing:packages.list".equals(HmgApiShortcutSync.diagModStatus(modDir, appsTxt, servicesTxt, pkgList, bundled))
+                        && !HmgApiShortcutSync.isModUpToDate(modDir, appsTxt, servicesTxt, pkgList, bundled),
                         "hmgapi: uninstalled shortcut APK triggers sync");
 
                 writeBytesNoSync(pkgList, "com.hkg.turzxmonitor.app 10207 0 /data/data/com.hkg.turzxmonitor.app default none\n".getBytes(UTF8));
                 writeBytesNoSync(new File(modDir, "HkgTurzxShortcut.apk"), new byte[]{1, 2, 3, 4});
-                assertTrue(!HmgApiShortcutSync.isModUpToDate(modDir, appsTxt, servicesTxt, pkgList, bundled),
+                assertTrue("mismatch:HkgTurzxShortcut.apk".equals(HmgApiShortcutSync.diagModStatus(modDir, appsTxt, servicesTxt, pkgList, bundled))
+                        && !HmgApiShortcutSync.isModUpToDate(modDir, appsTxt, servicesTxt, pkgList, bundled),
                         "hmgapi: mismatched APK hash triggers sync");
 
                 writeBytesNoSync(new File(modDir, "HkgTurzxShortcut.apk"), bundled[2]);
@@ -18982,6 +19033,16 @@ public class TurzxMonitorMain {
                 writeBytesNoSync(new File(modDir, ".disabled"), new byte[0]);
                 assertTrue(HmgApiShortcutSync.isModUpToDate(modDir, appsTxt, servicesTxt, pkgList, bundled),
                         "hmgapi: disabled mod with matching files stays disabled");
+
+                String syncSh = HmgApiShortcutSync.buildSyncScript("/dev/hkg_tmp/stage");
+                int idxInst = syncSh.indexOf("hmgapi.engine.Engine install");
+                int idxUninst = syncSh.indexOf("pm uninstall");
+                assertTrue(idxInst >= 0 && (idxUninst < 0 || idxUninst > idxInst),
+                        "hmgapi: never pm uninstall before Engine install");
+                assertTrue(syncSh.contains("engine apps")
+                        && syncSh.contains("INCONSISTENT_CERTIFICATES")
+                        && syncSh.contains("setprop sys.boot_completed 0"),
+                        "hmgapi: sync script runs engine apps & certificate-mismatch fallback");
             } finally {
                 HmgApiShortcutSync.deleteTree(tmpHmg);
             }
