@@ -159,6 +159,9 @@ public final class HudRenderer {
     private float blindLeftDanger = 0f, blindRightDanger = 0f;
     private float blindLeftAnim = 0f, blindRightAnim = 0f;
     private float pdwCamBlend = 0f;
+    private static final float PDW_TOP_OVERVIEW_DIST = 12.6f;
+    private float pdwFocusX = 0f, pdwFocusZ = 0f, pdwFocusDist = PDW_TOP_OVERVIEW_DIST;
+    private final float[] pdwFocusTmp = new float[3];
     private float curPdwPulse = 0f;
     private float rccaLeftAnim = 0f, rccaRightAnim = 0f;
     private volatile boolean forceParkView = false;
@@ -306,6 +309,71 @@ public final class HudRenderer {
             doorFocusParkYaw = 0f;
             doorFocusParkPitch = 17.0f;
             doorFocusParkZoom = 1.08f;
+        }
+    }
+
+    private static float pdwZoneWeight(int lvl) {
+        if (lvl >= 3) return 5.0f;
+        if (lvl == 2) return 2.4f;
+        if (lvl == 1) return 1.0f;
+        return 0f;
+    }
+
+    private static void computePdwTopFocus(HudState s, float[] outXZD) {
+        if (s == null) {
+            outXZD[0] = 0f;
+            outXZD[1] = 0f;
+            outXZD[2] = PDW_TOP_OVERVIEW_DIST;
+            return;
+        }
+        float sumW = 0f, sumWX = 0f, sumWZ = 0f;
+        int[] lvls = {s.pdwFl, s.pdwFc, s.pdwFr, s.pdwRl, s.pdwRc, s.pdwRr};
+        float[] zx = {-0.95f, 0.0f, 0.95f, -0.95f, 0.0f, 0.95f};
+        float[] zz = {-2.05f, -2.20f, -2.05f, 2.05f, 2.20f, 2.05f};
+        for (int i = 0; i < 6; i++) {
+            float w = pdwZoneWeight(lvls[i]);
+            if (w > 0f) {
+                sumW += w;
+                sumWX += w * zx[i];
+                sumWZ += w * zz[i];
+            }
+        }
+        if (s.rccaLeft) {
+            sumW += 5.5f;
+            sumWX += 5.5f * -1.65f;
+            sumWZ += 5.5f * 2.35f;
+        }
+        if (s.rccaRight) {
+            sumW += 5.5f;
+            sumWX += 5.5f * 1.65f;
+            sumWZ += 5.5f * 2.35f;
+        }
+        int fMax = Math.max(s.pdwFl, Math.max(s.pdwFc, s.pdwFr));
+        int rMax = Math.max(s.pdwRl, Math.max(s.pdwRc, s.pdwRr));
+        boolean hasFront = fMax > 0;
+        boolean hasRear = rMax > 0 || s.rccaLeft || s.rccaRight;
+        int effMax = (s.rccaLeft || s.rccaRight) ? 3 : Math.max(fMax, rMax);
+
+        if (sumW <= 0f) {
+            outXZD[0] = 0f;
+            outXZD[1] = 0f;
+            outXZD[2] = PDW_TOP_OVERVIEW_DIST;
+            return;
+        }
+        float wx = sumWX / sumW;
+        float wz = sumWZ / sumW;
+        if (hasFront && hasRear) {
+            outXZD[0] = Math.max(-0.60f, Math.min(0.60f, wx * 0.50f));
+            outXZD[1] = Math.max(-0.35f, Math.min(0.35f, wz * 0.25f));
+            outXZD[2] = (effMax >= 3) ? 10.8f : 11.4f;
+        } else {
+            outXZD[0] = Math.max(-1.25f, Math.min(1.25f, wx * 0.72f));
+            outXZD[1] = (wz >= 0f)
+                    ? Math.max(0f, Math.min(1.72f, wz * 0.78f))
+                    : Math.max(-1.52f, Math.min(0f, wz * 0.72f));
+            if (effMax >= 3) outXZD[2] = (s.rccaLeft || s.rccaRight) ? 7.2f : 6.5f;
+            else if (effMax == 2) outXZD[2] = 7.6f;
+            else outXZD[2] = 9.0f;
         }
     }
 
@@ -665,11 +733,23 @@ public final class HudRenderer {
 
             int maxPdw = Math.max(Math.max(s.pdwFl, Math.max(s.pdwFc, s.pdwFr)),
                     Math.max(s.pdwRl, Math.max(s.pdwRc, s.pdwRr)));
-            boolean pdwEngage = !parked && ("R".equals(gear) || maxPdw > 0 || s.rccaLeft || s.rccaRight);
-            float pdwStep = dt / 0.72f;
+            boolean pdwEngage = !parked && (s.pdwActive || "R".equals(gear) || maxPdw > 0 || s.rccaLeft || s.rccaRight);
+            float pdwStep = dt / 0.65f;
             if (pdwEngage) pdwCamBlend = Math.min(1f, pdwCamBlend + pdwStep);
             else pdwCamBlend = Math.max(0f, pdwCamBlend - pdwStep);
             float pe = pdwCamBlend * pdwCamBlend * pdwCamBlend * (pdwCamBlend * (pdwCamBlend * 6f - 15f) + 10f);
+
+            if (pdwEngage || pdwCamBlend > 0.001f) {
+                computePdwTopFocus(s, pdwFocusTmp);
+                float kFocus = 1f - (float) Math.exp(-dt * 4.6f);
+                pdwFocusX += (pdwFocusTmp[0] - pdwFocusX) * kFocus;
+                pdwFocusZ += (pdwFocusTmp[1] - pdwFocusZ) * kFocus;
+                pdwFocusDist += (pdwFocusTmp[2] - pdwFocusDist) * kFocus;
+            } else {
+                pdwFocusX = 0f;
+                pdwFocusZ = 0f;
+                pdwFocusDist = PDW_TOP_OVERVIEW_DIST;
+            }
 
             float rawPdwP = 0.5f + 0.5f * (float) Math.sin(camSimTimeSec * Math.PI * 2.0 * 3.6);
             float ptNorm = Math.max(0f, Math.min(1f, (rawPdwP - 0.14f) / 0.72f));
@@ -714,11 +794,14 @@ public final class HudRenderer {
 
             float pdwW = pe * (1f - om);
             if (pdwW > 0.001f) {
-                dTgtX = dTgtX + (0.0f - dTgtX) * pdwW;
-                dTgtY = dTgtY + (0.28f - dTgtY) * pdwW;
-                dTgtZ = dTgtZ + (-0.08f - dTgtZ) * pdwW;
-                dDist = dDist + (10.4f * driveZoom - dDist) * pdwW;
-                dPitchDeg = dPitchDeg + ((43.0f + drivePitchDeg) - dPitchDeg) * pdwW;
+                dTgtX = dTgtX + (pdwFocusX - dTgtX) * pdwW;
+                dTgtY = dTgtY + (0.20f - dTgtY) * pdwW;
+                dTgtZ = dTgtZ + (pdwFocusZ - dTgtZ) * pdwW;
+                float pdwDistGoal = Math.max(4.8f, pdwFocusDist * driveZoom);
+                dDist = (float) (dDist * Math.pow(pdwDistGoal / Math.max(1f, dDist), pdwW));
+                dYawDeg = wrapDeg180(dYawDeg + wrapDeg180(driveYawDeg - dYawDeg) * pdwW);
+                float topPitch = Math.min(86.0f, 83.0f + drivePitchDeg * 0.25f);
+                dPitchDeg = dPitchDeg + (topPitch - dPitchDeg) * pdwW;
                 dFov = dFov + (34.0f - dFov) * pdwW;
             }
 
@@ -884,10 +967,12 @@ public final class HudRenderer {
         int spdDisp = Math.max(0, Math.round(smoothSpeed));
         if (external3dCar) {
             float pb = parkFade * parkFade * parkFade * (parkFade * (parkFade * 6f - 15f) + 10f);
-            if (pb > 0.01f && !lightTheme) {
-                glow(c, vz[0] + vz[2] * 0.54f, vz[1] + vz[3] * 0.56f, vz[2] * 0.54f, 0xFFFFFF, 0.08f * pb);
+            float pe = pdwCamBlend * pdwCamBlend * pdwCamBlend * (pdwCamBlend * (pdwCamBlend * 6f - 15f) + 10f);
+            float topHide = Math.max(pb, pe);
+            if (topHide > 0.01f && !lightTheme) {
+                glow(c, vz[0] + vz[2] * 0.54f, vz[1] + vz[3] * 0.56f, vz[2] * 0.54f, 0xFFFFFF, 0.08f * topHide);
             }
-            float roadAlpha = Math.max(0f, Math.min(1f, 1f - pb * 1.45f));
+            float roadAlpha = Math.max(0f, Math.min(1f, 1f - topHide * 1.45f));
             if (roadAlpha >= 0.995f) {
                 drawRoad3d(c, s, vz, gear, spdDisp);
             } else if (roadAlpha > 0.01f) {
@@ -1256,9 +1341,19 @@ public final class HudRenderer {
         } else if (fMax > 0 && rMax > 0) {
             msg = "전·후방 주차센서 감지";
         } else if (fMax > 0) {
-            msg = "전방 주차센서 감지";
+            int fCnt = (s.pdwFl > 0 ? 1 : 0) + (s.pdwFc > 0 ? 1 : 0) + (s.pdwFr > 0 ? 1 : 0);
+            if (fCnt == 1) {
+                msg = (s.pdwFl > 0) ? "전방 좌측 감지" : (s.pdwFc > 0 ? "전방 중앙 감지" : "전방 우측 감지");
+            } else {
+                msg = "전방 주차센서 감지";
+            }
         } else {
-            msg = "후방 주차센서 감지";
+            int rCnt = (s.pdwRl > 0 ? 1 : 0) + (s.pdwRc > 0 ? 1 : 0) + (s.pdwRr > 0 ? 1 : 0);
+            if (rCnt == 1) {
+                msg = (s.pdwRl > 0) ? "후방 좌측 감지" : (s.pdwRc > 0 ? "후방 중앙 감지" : "후방 우측 감지");
+            } else {
+                msg = "후방 주차센서 감지";
+            }
         }
 
         int effL = rcca ? 3 : maxL;
@@ -2436,8 +2531,8 @@ public final class HudRenderer {
         boolean tbt = !parked && s.tbtDistM > 0 && vz != null;
         lastTbtActive = false;
         if (tbt) drawTbt(c, s, vz);
-        drawTpms(c, s, vz, false);
-        if (!parked) {
+        if (pdwCamBlend < 0.15f) drawTpms(c, s, vz, false);
+        if (!parked && pdwCamBlend < 0.15f) {
             Field lf = curL.fields.get("lane");
             String lane = s.laneConfPct > 0f ? String.format(Locale.US, "%.0f%%", s.laneConfPct)
                     : ((s.commaConnected || s.commaDirectConnected) ? ((s.isCruiseEngaged() || s.isSteeringEngaged()) ? "ON" : "대기") : "--");
