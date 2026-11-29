@@ -2480,7 +2480,12 @@ public final class HudRenderer {
         field(c, "speed", String.valueOf(spd), 0);
         drawTelltales(c, String.valueOf(spd), s.pbrake, iceMode, s.milOn);
 
-        if (!parked) {
+        int maxPdw = Math.max(Math.max(s.pdwFl, Math.max(s.pdwFc, s.pdwFr)),
+                Math.max(s.pdwRl, Math.max(s.pdwRc, s.pdwRr)));
+        boolean pdwHide = !parked && (pdwCamBlend >= 0.15f || s.pdwActive || "R".equals(gear)
+                || maxPdw > 0 || s.rccaLeft || s.rccaRight);
+
+        if (!parked && !pdwHide) {
             boolean camera = !(s.sdiType < 0 && s.sdiDistM <= 0);
             int limit = Math.max(0, s.sdiSpeedLimit);
             float[] lr = curL.rect("limit");
@@ -2528,11 +2533,11 @@ public final class HudRenderer {
             }
         }
 
-        boolean tbt = !parked && s.tbtDistM > 0 && vz != null;
+        boolean tbt = !parked && !pdwHide && s.tbtDistM > 0 && vz != null;
         lastTbtActive = false;
         if (tbt) drawTbt(c, s, vz);
-        if (pdwCamBlend < 0.15f) drawTpms(c, s, vz, false);
-        if (!parked && pdwCamBlend < 0.15f) {
+        if (!pdwHide && pdwCamBlend < 0.15f) drawTpms(c, s, vz, false);
+        if (!parked && !pdwHide) {
             Field lf = curL.fields.get("lane");
             String lane = s.laneConfPct > 0f ? String.format(Locale.US, "%.0f%%", s.laneConfPct)
                     : ((s.commaConnected || s.commaDirectConnected) ? ((s.isCruiseEngaged() || s.isSteeringEngaged()) ? "ON" : "대기") : "--");
