@@ -82,6 +82,8 @@ public class TurzxMonitorMain {
     public static final int THEME_AUTO = 0;
     public static final int THEME_DARK = 1;
     public static final int THEME_LIGHT = 2;
+    public static final int TRAFFIC_CLEAN = 0;
+    public static final int TRAFFIC_WIDE = 1;
     private static final Charset UTF8 = Charset.forName("UTF-8");
     public static final String RAMDISK_TMP_DIR = "/dev/hkg_tmp";
     static final String CMD_FILE_PATH = "/dev/hkg_tmp/hkg_turzxmonitor_cmd";
@@ -209,6 +211,7 @@ public class TurzxMonitorMain {
         public boolean hudDesignTesla = true;       // v1.5.0: Tesla-style HUD (false = classic Chromium 1:1 HUD)
         public int powertrainMode = POWERTRAIN_AUTO; // v1.5.13: 0=auto, 1=ev, 2=ice
         public int hudThemeMode = THEME_AUTO;        // v1.5.15: 0=auto, 1=dark, 2=light
+        public int trafficMode = TRAFFIC_CLEAN;      // 0=clean (adjacent lanes), 1=wide (1~2 lanes)
         // Telemetry (Binder/CAN) poll period of the separate poll thread
         public int telemetryPollMs = 100;
         public String commaIp = "";
@@ -3523,10 +3526,18 @@ public class TurzxMonitorMain {
                     mPAddRRect.invoke(path, rf, rad, rad, dirCW);
                     mClipPath.invoke(c, path);
                     if (parked || pdwActive) {
+                        trafficTracker.reset();
+                        roadSmoothInit = false;
+                        prevHasLead = false;
+                        leadAlpha = 0f;
+                        leadCoastSec = 0f;
+                        leadNavIdx = -1;
+                        leadPitchIdx = -1;
                         drawParkedCached(c, vz, head, brake, iceMode);
                         if (pdwActive) drawPdwOverlay(c, s, vz, now);
                     } else {
-                        drawRoad(c, s, vz, gear, spd, head, brake);
+                        float dtSim = (dt > 0f) ? dt : 0.05f;
+                        drawRoad(c, s, vz, gear, spd, head, brake, dtSim);
                     }
                     mRestore.invoke(c, sc);
                 }
@@ -3565,6 +3576,7 @@ public class TurzxMonitorMain {
             }
 
             private static NavSprite[][] navSets = null;
+            private static float[] navPitches = null;
             private static NavSprite navEgo = null, navTop = null;
             private static Object topHead = null, topTail = null;
             private static Method navDecode = null;
@@ -3662,6 +3674,10 @@ public class TurzxMonitorMain {
                     byte[] mt = readJarAssetBytes("navdy_meta.txt");
                     NavMeta nm = parseNavMeta(mt != null ? new String(mt, UTF8) : null);
                     navSets = nm.sets;
+                    navPitches = new float[navSets.length];
+                    for (int pi = 0; pi < navSets.length; pi++) {
+                        navPitches[pi] = navSets[pi][0].pitch;
+                    }
                     navEgo = nm.ego;
                     navTop = nm.top;
                     navDecode = dec;
@@ -3778,14 +3794,447 @@ public class TurzxMonitorMain {
 
             private static Object roadShader = null;
 
-            private static void drawRoad(Object c, TelemetrySnapshot s, float[] vz, String gear, int spd,
-                                         boolean head, boolean brake) throws Exception {
-                float vx = vz[0], vy = vz[1], vw = vz[2], vh = vz[3];
-                float curve = 0f;
-                if (s.pathPoly != null && s.pathPoly.length >= 3) curve = Math.max(-0.0025f, Math.min(0.0025f, s.pathPoly[2]));
-                if (Math.abs(curve) < 1e-6f && Math.abs(s.steeringAngleDeg) > 0.05f) {
-                    curve = Math.max(-0.0025f, Math.min(0.0025f, -s.steeringAngleDeg * 0.000025f));
+            /** Stabilized multi-object tracker for neighbouring radar vehicles (clean vs wide mode). */
+            static final class TrafficTracker {
+                static final int MAX_SLOTS = 16;
+                static final int MAX_OBS = 12;
+
+                static final class Track {
+                    boolean active = false;
+                    boolean confirmed = false;
+                    boolean hasMatch = false;
+                    float d = 0f;
+                    float y = 0f;
+                    float targetD = 0f;
+                    float targetY = 0f;
+                    float vMps = Float.NaN;
+                    float aMps2 = 0f;
+                    float seenSec = 0f;
+                    float missSec = 0f;
+                    float alpha = 0f;
+                    float visAlpha = 0f;
+                    boolean brakeOn = false;
+                    int lastNavIdx = -1;
+                    int lastPitchIdx = -1;
                 }
+
+                private final float laneWidth;
+                private final Track[] slots = new Track[MAX_SLOTS];
+                private final Track[] visible = new Track[MAX_SLOTS];
+                private int visibleCount = 0;
+                private long lastTrafficMs = Long.MIN_VALUE;
+
+                private final float[] obsD = new float[MAX_OBS];
+                private final float[] obsY = new float[MAX_OBS];
+                private final float[] obsA = new float[MAX_OBS];
+                private final float[] obsV = new float[MAX_OBS];
+                private final int[] obsCnt = new int[MAX_OBS];
+                private final int[] obsVCnt = new int[MAX_OBS];
+                private final boolean[] trackUsed = new boolean[MAX_SLOTS];
+                private final boolean[] obsUsed = new boolean[MAX_OBS];
+
+                TrafficTracker(float laneWidth) {
+                    this.laneWidth = laneWidth;
+                    for (int i = 0; i < MAX_SLOTS; i++) slots[i] = new Track();
+                }
+
+                void reset() {
+                    for (int i = 0; i < MAX_SLOTS; i++) {
+                        Track t = slots[i];
+                        t.active = false;
+                        t.confirmed = false;
+                        t.hasMatch = false;
+                        t.alpha = 0f;
+                        t.visAlpha = 0f;
+                        t.seenSec = 0f;
+                        t.missSec = 0f;
+                        t.lastNavIdx = -1;
+                        t.lastPitchIdx = -1;
+                    }
+                    visibleCount = 0;
+                    lastTrafficMs = Long.MIN_VALUE;
+                }
+
+                static boolean isFilteredTarget(int egoKph, String gear, float vMps) {
+                    if (Float.isNaN(vMps)) return false;
+                    if (!"R".equals(gear) && vMps < -1.5f) return true;
+                    if (egoKph >= 45 && vMps < 2.5f) return true;
+                    if (egoKph >= 20 && vMps < 1.8f) return true;
+                    return false;
+                }
+
+                static float applyLaneSnap(float rawY, int mode, float laneW) {
+                    float half = laneW * 0.5f;
+                    if (Math.abs(rawY) < half) return rawY;
+                    float c;
+                    if (mode == TRAFFIC_WIDE && Math.abs(rawY) >= laneW * 1.5f) {
+                        c = (rawY >= 0f ? 2f : -2f) * laneW;
+                    } else {
+                        c = (rawY >= 0f ? 1f : -1f) * laneW;
+                    }
+                    float laneSnapBand = (mode == TRAFFIC_WIDE) ? 0.90f : 1.15f;
+                    float laneSnapStrength = (mode == TRAFFIC_WIDE) ? 0.38f : 0.78f;
+                    float err = rawY - c;
+                    float absErr = Math.abs(err);
+                    if (absErr >= laneSnapBand) return rawY;
+                    float u = 1f - (absErr / laneSnapBand);
+                    float w = u * u * (3f - 2f * u);
+                    return rawY - err * (laneSnapStrength * w);
+                }
+
+                static int hysteresisYawIndex(double relDeg, int prevIdx) {
+                    int raw = Math.max(0, Math.min(24, (int) Math.round(relDeg / 2.0) + 12));
+                    if (prevIdx >= 0 && prevIdx <= 24 && Math.abs(relDeg - (prevIdx - 12) * 2.0) < 1.65) {
+                        return prevIdx;
+                    }
+                    return raw;
+                }
+
+                static int hysteresisPitchSet(float[] setPitches, float elevDeg, int prevSet) {
+                    if (setPitches == null || setPitches.length == 0) return 0;
+                    int best = 0;
+                    float bestDiff = Math.abs(setPitches[0] - elevDeg);
+                    for (int i = 1; i < setPitches.length; i++) {
+                        float diff = Math.abs(setPitches[i] - elevDeg);
+                        if (diff < bestDiff) {
+                            bestDiff = diff;
+                            best = i;
+                        }
+                    }
+                    if (prevSet >= 0 && prevSet < setPitches.length && best != prevSet) {
+                        if (Math.abs(setPitches[prevSet] - elevDeg) - bestDiff < 0.7f) {
+                            return prevSet;
+                        }
+                    }
+                    return best;
+                }
+
+                private static float smoothstep(float edge0, float edge1, float x) {
+                    if (edge1 <= edge0) return x >= edge1 ? 1f : 0f;
+                    float t = Math.max(0f, Math.min(1f, (x - edge0) / (edge1 - edge0)));
+                    return t * t * (3f - 2f * t);
+                }
+
+                void update(float dt, long nowMs, int egoKph, String gear,
+                            boolean hasLead, float leadD, float leadY,
+                            float[] rawTraffic, long trafficMs, boolean dataFresh, int trafficMode) {
+                    if (dt <= 0f) dt = 0.05f;
+                    int mode = (trafficMode == TRAFFIC_WIDE) ? TRAFFIC_WIDE : TRAFFIC_CLEAN;
+
+                    float minD = -12.0f;
+                    float maxD = (mode == TRAFFIC_WIDE) ? 90.0f : 65.0f;
+                    float maxAbsY = laneWidth * ((mode == TRAFFIC_WIDE) ? 2.60f : 1.55f);
+                    int maxCars = (mode == TRAFFIC_WIDE) ? 8 : 5;
+                    float confirmSec = (mode == TRAFFIC_WIDE) ? 0.15f : 0.22f;
+                    float coastSec = (mode == TRAFFIC_WIDE) ? 0.38f : 0.45f;
+                    float fadeInSec = (mode == TRAFFIC_WIDE) ? 0.22f : 0.28f;
+                    float fadeOutSec = (mode == TRAFFIC_WIDE) ? 0.26f : 0.32f;
+                    float dRate = (mode == TRAFFIC_WIDE) ? 8.5f : 6.5f;
+                    float yRate = (mode == TRAFFIC_WIDE) ? 4.2f : 2.6f;
+                    float yDeadband = (mode == TRAFFIC_WIDE) ? 0.12f : 0.22f;
+                    float farFadeStart = (mode == TRAFFIC_WIDE) ? 58.0f : 42.0f;
+                    float farFadeEnd = (mode == TRAFFIC_WIDE) ? 90.0f : 65.0f;
+
+                    boolean fresh = dataFresh && rawTraffic != null && (nowMs - trafficMs) < 1500L;
+                    boolean newPacket = fresh && (trafficMs != lastTrafficMs);
+                    float egoMps = egoKph / 3.6f;
+
+                    if (!fresh || (nowMs - trafficMs) > 650L) {
+                        for (int i = 0; i < MAX_SLOTS; i++) {
+                            Track t = slots[i];
+                            if (!t.active) continue;
+                            t.hasMatch = false;
+                            float vRel = Float.isNaN(t.vMps) ? 0f : Math.max(-20f, Math.min(20f, t.vMps - egoMps));
+                            t.targetD += vRel * dt;
+                        }
+                    } else if (newPacket) {
+                        lastTrafficMs = trafficMs;
+
+                        int obsCount = 0;
+                        for (int i = 0; i + 3 < rawTraffic.length; i += TRAFFIC_STRIDE) {
+                            float d = rawTraffic[i];
+                            float y = rawTraffic[i + 1];
+                            float a = rawTraffic[i + 2];
+                            float v = rawTraffic[i + 3];
+                            if (Float.isNaN(d) || Float.isNaN(y)) continue;
+                            if (isFilteredTarget(egoKph, gear, v)) continue;
+                            if (d < minD || d > maxD || Math.abs(y) > maxAbsY) continue;
+                            if (d >= -2.5f && d < 3.5f && Math.abs(y) < 1.55f) continue;
+                            if (hasLead && Math.abs(d - leadD) < 4.5f && Math.abs(y - leadY) < 1.75f) continue;
+                            if (mode == TRAFFIC_CLEAN && hasLead && Math.abs(y) < 1.45f && Math.abs(d - leadD) < 10.0f) continue;
+
+                            int mergeIdx = -1;
+                            for (int k = 0; k < obsCount; k++) {
+                                if (Math.abs(d - obsD[k]) < 4.5f && Math.abs(y - obsY[k]) < 1.7f) {
+                                    mergeIdx = k;
+                                    break;
+                                }
+                            }
+                            if (mergeIdx >= 0) {
+                                int cnt = obsCnt[mergeIdx];
+                                obsD[mergeIdx] = (obsD[mergeIdx] * cnt + d) / (cnt + 1);
+                                obsY[mergeIdx] = (obsY[mergeIdx] * cnt + y) / (cnt + 1);
+                                if (!Float.isNaN(a)) obsA[mergeIdx] = Math.min(obsA[mergeIdx], a);
+                                if (!Float.isNaN(v)) {
+                                    int vc = obsVCnt[mergeIdx];
+                                    obsV[mergeIdx] = (vc == 0) ? v : (obsV[mergeIdx] * vc + v) / (vc + 1);
+                                    obsVCnt[mergeIdx] = vc + 1;
+                                }
+                                obsCnt[mergeIdx] = cnt + 1;
+                            } else if (obsCount < MAX_OBS) {
+                                obsD[obsCount] = d;
+                                obsY[obsCount] = y;
+                                obsA[obsCount] = Float.isNaN(a) ? 0f : a;
+                                obsV[obsCount] = v;
+                                obsCnt[obsCount] = 1;
+                                obsVCnt[obsCount] = Float.isNaN(v) ? 0 : 1;
+                                obsCount++;
+                            }
+                        }
+
+                        for (int i = 0; i < MAX_SLOTS; i++) {
+                            trackUsed[i] = false;
+                            if (slots[i].active) {
+                                float vRel = Float.isNaN(slots[i].vMps) ? 0f : Math.max(-20f, Math.min(20f, slots[i].vMps - egoMps));
+                                slots[i].targetD += vRel * dt;
+                            }
+                        }
+                        for (int k = 0; k < obsCount; k++) obsUsed[k] = false;
+
+                        while (true) {
+                            int bestTi = -1;
+                            int bestOi = -1;
+                            float bestCost = Float.MAX_VALUE;
+                            for (int ti = 0; ti < MAX_SLOTS; ti++) {
+                                Track t = slots[ti];
+                                if (!t.active || trackUsed[ti]) continue;
+                                for (int oi = 0; oi < obsCount; oi++) {
+                                    if (obsUsed[oi]) continue;
+                                    float dd = t.targetD - obsD[oi];
+                                    float dy = t.targetY - obsY[oi];
+                                    if (Math.abs(dd) > 7.5f || Math.abs(dy) > 2.2f) continue;
+                                    float nd = dd / 4.0f;
+                                    float ny = dy / 1.1f;
+                                    float cost = nd * nd + ny * ny;
+                                    if (cost < bestCost) {
+                                        bestCost = cost;
+                                        bestTi = ti;
+                                        bestOi = oi;
+                                    }
+                                }
+                            }
+                            if (bestTi < 0) break;
+
+                            trackUsed[bestTi] = true;
+                            obsUsed[bestOi] = true;
+                            Track t = slots[bestTi];
+                            t.targetD = obsD[bestOi];
+                            t.targetY = obsY[bestOi];
+                            float ov = obsV[bestOi];
+                            if (!Float.isNaN(ov)) {
+                                t.vMps = Float.isNaN(t.vMps) ? ov : (t.vMps * 0.65f + ov * 0.35f);
+                            }
+                            t.aMps2 = t.aMps2 * 0.75f + obsA[bestOi] * 0.25f;
+                            if (t.aMps2 < -1.6f) t.brakeOn = true;
+                            else if (t.aMps2 > -0.9f) t.brakeOn = false;
+                            t.missSec = 0f;
+                            t.hasMatch = true;
+                        }
+
+                        for (int ti = 0; ti < MAX_SLOTS; ti++) {
+                            if (slots[ti].active && !trackUsed[ti]) slots[ti].hasMatch = false;
+                        }
+
+                        for (int oi = 0; oi < obsCount; oi++) {
+                            if (obsUsed[oi]) continue;
+                            int slotIdx = findFreeOrEvictSlot();
+                            Track t = slots[slotIdx];
+                            t.active = true;
+                            t.confirmed = false;
+                            t.hasMatch = true;
+                            t.targetD = obsD[oi];
+                            t.d = obsD[oi];
+                            t.targetY = obsY[oi];
+                            t.y = applyLaneSnap(obsY[oi], mode, laneWidth);
+                            t.vMps = obsV[oi];
+                            t.aMps2 = obsA[oi];
+                            t.brakeOn = t.aMps2 < -1.6f;
+                            t.seenSec = 0f;
+                            t.missSec = 0f;
+                            t.alpha = 0f;
+                            t.visAlpha = 0f;
+                            t.lastNavIdx = -1;
+                            t.lastPitchIdx = -1;
+                        }
+                    } else {
+                        for (int i = 0; i < MAX_SLOTS; i++) {
+                            Track t = slots[i];
+                            if (!t.active) continue;
+                            float vRel = Float.isNaN(t.vMps) ? 0f : Math.max(-20f, Math.min(20f, t.vMps - egoMps));
+                            t.targetD += vRel * dt;
+                        }
+                    }
+
+                    float kD = 1f - (float) Math.exp(-dt * dRate);
+                    float kY = 1f - (float) Math.exp(-dt * yRate);
+                    for (int i = 0; i < MAX_SLOTS; i++) {
+                        Track t = slots[i];
+                        if (!t.active) continue;
+
+                        t.d += (t.targetD - t.d) * kD;
+                        float wantY = applyLaneSnap(t.targetY, mode, laneWidth);
+                        float dy = wantY - t.y;
+                        if (Math.abs(dy) > yDeadband) {
+                            float eff = Math.signum(dy) * (Math.abs(dy) - yDeadband * 0.5f);
+                            t.y += eff * kY;
+                        }
+
+                        boolean outOfBounds = t.d < (minD - 2.0f) || t.d > (maxD + 3.0f) || Math.abs(t.y) > (maxAbsY + 0.5f);
+                        if (outOfBounds) {
+                            t.hasMatch = false;
+                            t.alpha = Math.max(0f, t.alpha - dt / fadeOutSec);
+                            if (t.alpha <= 0.005f) {
+                                t.active = false;
+                                continue;
+                            }
+                        } else if (t.hasMatch) {
+                            t.seenSec += dt;
+                            if (!t.confirmed && t.seenSec >= confirmSec) t.confirmed = true;
+                            if (t.confirmed) t.alpha = Math.min(1f, t.alpha + dt / fadeInSec);
+                        } else {
+                            t.missSec += dt;
+                            if (!t.confirmed) {
+                                if (t.missSec > 0.18f) {
+                                    t.active = false;
+                                    continue;
+                                }
+                            } else if (t.missSec > coastSec) {
+                                t.alpha = Math.max(0f, t.alpha - dt / fadeOutSec);
+                                if (t.alpha <= 0.005f) {
+                                    t.active = false;
+                                    continue;
+                                }
+                            }
+                        }
+
+                        float distFade = 1f - smoothstep(farFadeStart, farFadeEnd, Math.max(0f, t.d)) * 0.72f;
+                        t.visAlpha = t.alpha * distFade;
+                    }
+
+                    int nVis = 0;
+                    for (int i = 0; i < MAX_SLOTS; i++) {
+                        Track t = slots[i];
+                        if (!t.active || !t.confirmed || t.visAlpha <= 0.01f) continue;
+                        if (t.d < minD || t.d > maxD || Math.abs(t.y) > maxAbsY + 0.5f) continue;
+                        visible[nVis++] = t;
+                    }
+                    for (int i = 1; i < nVis; i++) {
+                        Track cur = visible[i];
+                        float curAbsD = Math.abs(cur.d);
+                        int j = i - 1;
+                        while (j >= 0 && Math.abs(visible[j].d) > curAbsD) {
+                            visible[j + 1] = visible[j];
+                            j--;
+                        }
+                        visible[j + 1] = cur;
+                    }
+                    visibleCount = Math.min(nVis, maxCars);
+                }
+
+                private int findFreeOrEvictSlot() {
+                    for (int i = 0; i < MAX_SLOTS; i++) {
+                        if (!slots[i].active) return i;
+                    }
+                    int best = 0;
+                    float lowestScore = Float.MAX_VALUE;
+                    for (int i = 0; i < MAX_SLOTS; i++) {
+                        Track t = slots[i];
+                        float score = (t.confirmed ? 100f : 0f) + t.alpha * 10f - t.missSec;
+                        if (score < lowestScore) {
+                            lowestScore = score;
+                            best = i;
+                        }
+                    }
+                    return best;
+                }
+
+                int getVisibleTracks(Track[] out) {
+                    int n = Math.min(visibleCount, out.length);
+                    for (int i = 0; i < n; i++) out[i] = visible[i];
+                    return n;
+                }
+            }
+
+            private static final TrafficTracker trafficTracker = new TrafficTracker(3.6f);
+            private static final TrafficTracker.Track[] visTracks = new TrafficTracker.Track[16];
+            private static boolean roadSmoothInit = false;
+            private static float smoothCurve = 0f, smoothLeadDist = 0f, smoothLeadY = 0f, smoothLeadAccel = 0f;
+            private static boolean prevHasLead = false, leadBrakeOn = false;
+            private static float leadCoastSec = 0f, leadAlpha = 0f;
+            private static int leadNavIdx = -1, leadPitchIdx = -1;
+
+            private static void drawRoad(Object c, TelemetrySnapshot s, float[] vz, String gear, int spd,
+                                         boolean head, boolean brake, float dt) throws Exception {
+                float vx = vz[0], vy = vz[1], vw = vz[2], vh = vz[3];
+                float rawCurve = 0f;
+                if (s.pathPoly != null && s.pathPoly.length >= 3) rawCurve = Math.max(-0.0025f, Math.min(0.0025f, s.pathPoly[2]));
+                if (Math.abs(rawCurve) < 1e-6f && Math.abs(s.steeringAngleDeg) > 0.05f) {
+                    rawCurve = Math.max(-0.0025f, Math.min(0.0025f, -s.steeringAngleDeg * 0.000025f));
+                }
+                if (!roadSmoothInit) {
+                    roadSmoothInit = true;
+                    smoothCurve = rawCurve;
+                    if (s.hasLeadCar && s.leadDistM > 0.5f) {
+                        smoothLeadDist = s.leadDistM;
+                        smoothLeadY = s.leadYRightM;
+                        smoothLeadAccel = s.leadAccelMps2;
+                        prevHasLead = true;
+                        leadAlpha = 1f;
+                        leadCoastSec = 0f;
+                        leadBrakeOn = s.leadAccelMps2 < -1.6f;
+                    } else {
+                        prevHasLead = false;
+                        leadAlpha = 0f;
+                        leadCoastSec = 0f;
+                        leadBrakeOn = false;
+                    }
+                } else {
+                    float aCurve = 1f - (float) Math.exp(-dt * 8.0f);
+                    smoothCurve += (rawCurve - smoothCurve) * aCurve;
+                    if (s.hasLeadCar && s.leadDistM > 0.5f) {
+                        if (!prevHasLead || Math.abs(s.leadDistM - smoothLeadDist) > 15f) {
+                            smoothLeadDist = s.leadDistM;
+                            smoothLeadY = s.leadYRightM;
+                            smoothLeadAccel = s.leadAccelMps2;
+                        } else {
+                            float aLeadD = 1f - (float) Math.exp(-dt * 8.0f);
+                            float aLeadY = 1f - (float) Math.exp(-dt * 5.5f);
+                            float aLeadA = 1f - (float) Math.exp(-dt * 6.0f);
+                            smoothLeadDist += (s.leadDistM - smoothLeadDist) * aLeadD;
+                            float ldy = s.leadYRightM - smoothLeadY;
+                            if (Math.abs(ldy) > 0.08f) {
+                                smoothLeadY += Math.signum(ldy) * (Math.abs(ldy) - 0.04f) * aLeadY;
+                            }
+                            smoothLeadAccel += (s.leadAccelMps2 - smoothLeadAccel) * aLeadA;
+                        }
+                        if (smoothLeadAccel < -1.6f) leadBrakeOn = true;
+                        else if (smoothLeadAccel > -0.9f) leadBrakeOn = false;
+                        leadCoastSec = 0f;
+                        leadAlpha = Math.min(1f, leadAlpha + dt / 0.22f);
+                        prevHasLead = true;
+                    } else {
+                        leadCoastSec += dt;
+                        if (leadCoastSec > 0.25f) {
+                            leadAlpha = Math.max(0f, leadAlpha - dt / 0.22f);
+                        }
+                        if (leadAlpha <= 0.005f) {
+                            prevHasLead = false;
+                            leadNavIdx = -1;
+                            leadPitchIdx = -1;
+                        }
+                    }
+                }
+                float curve = smoothCurve;
                 // Chase camera: the ego car's rear sits on the bottom edge seen EGO_PITCH_DEG from above, its size as before
                 final float bottom = vy + vh, horizon = vy + vh * 0.38f, bottomV = vy + vh * 0.985f;
                 final float tanP = (float) Math.tan(Math.toRadians(EGO_PITCH_DEG));
@@ -3852,9 +4301,9 @@ public class TurzxMonitorMain {
                 }
                 mSetShader.invoke(pFill, new Object[]{null});
 
-                boolean hasLead = s.hasLeadCar && s.leadDistM > 0.5f;
-                float leadX = hasLead ? camX(egoD, s.leadDistM) : 0f;
-                boolean crit = hasLead && s.leadDistM <= 12f, close = hasLead && s.leadDistM <= 18f;
+                boolean hasLead = leadAlpha > 0.01f && smoothLeadDist > 0.5f;
+                float leadX = hasLead ? camX(egoD, smoothLeadDist) : 0f;
+                boolean crit = hasLead && smoothLeadDist <= 12f, close = hasLead && smoothLeadDist <= 18f;
                 if ("D".equals(gear) || "R".equals(gear)) {
                     boolean apPath = s.isCruiseEngaged() || s.isSteeringEngaged();
                     float end = hasLead ? leadX - 1.5f : near + 70f;
@@ -3882,50 +4331,70 @@ public class TurzxMonitorMain {
                     mSetShader.invoke(pFill, new Object[]{null});
                 }
 
-                // vehicles far -> near: neighbour lanes (fresh radar lists) + lead; sprite per viewing angle / elevation
+                // Stabilized vehicles far -> near: neighbour lanes (tracked) + lead; sprite per viewing angle / elevation with hysteresis
                 long now = System.currentTimeMillis();
-                float[] tr = (s.carrotConnected && s.trafficLeads != null && now - s.trafficMs < 1500L) ? s.trafficLeads : new float[0];
-                final int st = TRAFFIC_STRIDE;
-                int n = (hasLead ? 1 : 0);
-                for (int i = 0; i + st - 1 < tr.length; i += st) if (!isStationaryTarget(spd, tr[i + 3])) n++;
-                float[] cx = new float[n], cy = new float[n];
+                trafficTracker.update(dt, now, spd, gear, hasLead, smoothLeadDist, smoothLeadY,
+                        s.trafficLeads, s.trafficMs, s.carrotConnected, LiveTuning.trafficMode);
+                int trCount = trafficTracker.getVisibleTracks(visTracks);
+                int n = (hasLead ? 1 : 0) + trCount;
+                float[] cx = new float[n], cy = new float[n], alphaA = new float[n];
                 int[] cl = new int[n];
                 boolean[] isLead = new boolean[n];
+                TrafficTracker.Track[] trackA = new TrafficTracker.Track[n];
                 int m = 0;
-                for (int i = 0; i + st - 1 < tr.length; i += st) {
-                    // v1.5.6: radar lists also hold guard rails / signs - skip targets standing still while we drive
-                    if (isStationaryTarget(spd, tr[i + 3])) continue;
-                    cx[m] = camX(egoD, tr[i]);
-                    cy[m] = tr[i + 1];
-                    cl[m] = tr[i + 2] < -1.5f ? 2 : (head ? 1 : 0);
+                for (int i = 0; i < trCount; i++) {
+                    TrafficTracker.Track trk = visTracks[i];
+                    if (trk.d < 0.5f) continue;
+                    cx[m] = camX(egoD, trk.d);
+                    cy[m] = trk.y;
+                    alphaA[m] = trk.visAlpha;
+                    cl[m] = trk.brakeOn ? 2 : (head ? 1 : 0);
+                    trackA[m] = trk;
                     m++;
                 }
                 if (hasLead) {
                     cx[m] = leadX;
-                    cy[m] = s.leadYRightM;
-                    cl[m] = s.leadAccelMps2 < -1.5f ? 2 : (head ? 1 : 0);
+                    cy[m] = smoothLeadY;
+                    alphaA[m] = leadAlpha;
+                    cl[m] = leadBrakeOn ? 2 : (head ? 1 : 0);
                     isLead[m] = true;
+                    m++;
                 }
-                // insertion sort by distance, farthest first (n <= 13)
-                for (int i = 1; i < n; i++) {
+                // insertion sort by distance, farthest first (m <= 9)
+                for (int i = 1; i < m; i++) {
                     for (int j = i; j > 0 && cx[j] > cx[j - 1]; j--) {
                         float t = cx[j]; cx[j] = cx[j - 1]; cx[j - 1] = t;
                         t = cy[j]; cy[j] = cy[j - 1]; cy[j - 1] = t;
+                        t = alphaA[j]; alphaA[j] = alphaA[j - 1]; alphaA[j - 1] = t;
                         int ti = cl[j]; cl[j] = cl[j - 1]; cl[j - 1] = ti;
                         boolean tb = isLead[j]; isLead[j] = isLead[j - 1]; isLead[j - 1] = tb;
+                        TrafficTracker.Track tt = trackA[j]; trackA[j] = trackA[j - 1]; trackA[j - 1] = tt;
                     }
                 }
                 boolean nav = navReady();
                 float tagX = 0f, tagY = 0f;
                 boolean tag = false;
-                for (int i = 0; i < n; i++) {
+                for (int i = 0; i < m; i++) {
                     float x = cx[i], y = cy[i];
                     float gx = camU(x, y), gy = camV(x);
                     float top;
                     if (nav) {
                         float elev = (float) Math.toDegrees(Math.atan2(camH, x));
-                        NavSprite sp = navSets[navSetFor(navSets, elev)][navIndex(x, y, curve, egoD)];
-                        float alpha = Math.max(0.35f, Math.min(1f, 1.3f - (x - egoD) / 90f));
+                        float r = Math.max(0f, x - egoD);
+                        double relDeg = Math.toDegrees(Math.atan2(y + curve * r * r * 0.5f, x) - curve * r);
+                        TrafficTracker.Track trk = trackA[i];
+                        int nIdx = TrafficTracker.hysteresisYawIndex(relDeg, trk != null ? trk.lastNavIdx : leadNavIdx);
+                        int pIdx = TrafficTracker.hysteresisPitchSet(navPitches, elev, trk != null ? trk.lastPitchIdx : leadPitchIdx);
+                        if (trk != null) {
+                            trk.lastNavIdx = nIdx;
+                            trk.lastPitchIdx = pIdx;
+                        } else {
+                            leadNavIdx = nIdx;
+                            leadPitchIdx = pIdx;
+                        }
+                        NavSprite sp = navSets[pIdx][nIdx];
+                        float alpha = Math.max(0.35f, Math.min(1f, 1.3f - (x - egoD) / 90f)) * alphaA[i];
+                        if (alpha <= 0.01f) continue;
                         Object tp = isLead[i]
                                 ? ((lightTheme && pTintLeadLight != null) ? pTintLeadLight : pTintLead)
                                 : ((lightTheme && pTintOtherLight != null) ? pTintOtherLight : pTintOther);
@@ -3944,11 +4413,12 @@ public class TurzxMonitorMain {
                     }
                 }
                 if (tag) {
-                    String t = Math.round(s.leadDistM) + " m";
+                    String t = Math.round(smoothLeadDist) + " m";
                     float size = vw / 30f;
                     float tw = measure(t, size, true);
-                    text(c, t, tagX - tw / 2f, tagY - vw / 120f, size, true,
-                            themeColor(crit ? 0xFFFF4D63 : (close ? 0xFFF5A623 : 0xFFC9CBD1), lightTheme));
+                    int tagCol = themeColor(crit ? 0xFFFF4D63 : (close ? 0xFFF5A623 : 0xFFC9CBD1), lightTheme);
+                    int tagARGB = (tagCol & 0x00FFFFFF) | (Math.max(0, Math.min(255, Math.round(leadAlpha * 255f))) << 24);
+                    text(c, t, tagX - tw / 2f, tagY - vw / 120f, size, true, tagARGB);
                 }
 
                 // ego car on the same camera: rear ground point at (egoD, 0) = bottom edge, true scale
@@ -9545,6 +10015,7 @@ public class TurzxMonitorMain {
             config.hudDesignTesla = loaded.hudDesignTesla;
             config.powertrainMode = loaded.powertrainMode;
             config.hudThemeMode = loaded.hudThemeMode;
+            config.trafficMode = loaded.trafficMode;
             config.telemetryPollMs = loaded.telemetryPollMs;
             LiveTuning.loadFrom(config);
             config.commaIp = loaded.commaIp;
@@ -10694,6 +11165,8 @@ public class TurzxMonitorMain {
                     new int[]{POWERTRAIN_AUTO, POWERTRAIN_EV, POWERTRAIN_ICE}, 20f), 10);
             addLabeled(u, g1, "화면 테마", segmented(u, 10, new String[]{"자동", "다크", "라이트"},
                     new int[]{THEME_AUTO, THEME_DARK, THEME_LIGHT}, 20f), 10);
+            addLabeled(u, g1, "주변 차량", segmented(u, 11, new String[]{"깔끔형", "광역형"},
+                    new int[]{TRAFFIC_CLEAN, TRAFFIC_WIDE}, 20f), 10);
             addSwitchRow(u, g1, "화면 180° 회전", 8);
             addSwitchRow(u, g1, "ADAS 도로 표시", 3);
             u.add(row, g1, u.lpw(0, -1, 1f));
@@ -12038,7 +12511,7 @@ public class TurzxMonitorMain {
         static final int[] TARGET_FPS_STEPS = new int[]{5, 8, 10, 12, 15, 20, 25};
         static final int[] PANEL_FPS_STEPS = new int[]{0, 10, 15, 20, 25, 30};
         static final int[] POLL_MS_STEPS = new int[]{100, 150, 200, 300, 500, 1000};
-        static final String[] ROW_LABELS = new String[]{"JPEG 품질", "목표 FPS", "패널 FPS (0x0F)", "ADAS 도로", "수집 주기", "부분 인코딩", "렌더 방식", "디자인", "화면 회전", "차종 모드", "화면 테마"};
+        static final String[] ROW_LABELS = new String[]{"JPEG 품질", "목표 FPS", "패널 FPS (0x0F)", "ADAS 도로", "수집 주기", "부분 인코딩", "렌더 방식", "디자인", "화면 회전", "차종 모드", "화면 테마", "주변 차량"};
 
         static volatile int jpegQuality = 75;
         static volatile int targetFps = 15;
@@ -12056,6 +12529,8 @@ public class TurzxMonitorMain {
         static volatile int powertrainMode = POWERTRAIN_AUTO;
         /** v1.5.15: 0=auto, 1=dark, 2=light. */
         static volatile int hudThemeMode = THEME_AUTO;
+        /** 0=clean (adjacent 1st lanes), 1=wide (1st+2nd lanes). */
+        static volatile int trafficMode = TRAFFIC_CLEAN;
         /** Set when panelFps changed: the sender thread pushes CMD 0x0F to the connected panel. */
         static volatile boolean panelFpsDirty = false;
 
@@ -12073,6 +12548,7 @@ public class TurzxMonitorMain {
                     ? c.powertrainMode : POWERTRAIN_AUTO;
             hudThemeMode = (c.hudThemeMode == THEME_DARK || c.hudThemeMode == THEME_LIGHT)
                     ? c.hudThemeMode : THEME_AUTO;
+            trafficMode = (c.trafficMode == TRAFFIC_WIDE) ? TRAFFIC_WIDE : TRAFFIC_CLEAN;
         }
 
         static void saveTo(MonitorConfig c) {
@@ -12087,6 +12563,7 @@ public class TurzxMonitorMain {
             c.usbRotation = rotate180 ? 90 : 270;
             c.powertrainMode = powertrainMode;
             c.hudThemeMode = hudThemeMode;
+            c.trafficMode = trafficMode;
         }
 
         /** Portrait rotation handed to the encoder (270 = normal, 90 = picture turned 180 degrees). */
@@ -12130,8 +12607,10 @@ public class TurzxMonitorMain {
                     return rotate180 ? "180°" : "기본";
                 case 9:
                     return powertrainMode == POWERTRAIN_EV ? "EV" : (powertrainMode == POWERTRAIN_ICE ? "내연차" : "자동");
-                default:
+                case 10:
                     return hudThemeMode == THEME_DARK ? "다크" : (hudThemeMode == THEME_LIGHT ? "라이트" : "자동");
+                default:
+                    return trafficMode == TRAFFIC_WIDE ? "광역형" : "깔끔형";
             }
         }
 
@@ -12140,6 +12619,7 @@ public class TurzxMonitorMain {
                     : (powertrainMode == POWERTRAIN_ICE ? " · 내연차" : "");
             String thSfx = hudThemeMode == THEME_DARK ? " · 다크"
                     : (hudThemeMode == THEME_LIGHT ? " · 라이트" : "");
+            String trSfx = trafficMode == TRAFFIC_WIDE ? " · 광역" : "";
             return "q" + jpegQuality + " · " + targetFps + "fps · 패널" + (panelFps > 0 ? String.valueOf(panelFps) : "끔")
                     + " · 도로" + (roadEnabled ? "ON" : "OFF") + " · 수집" + pollMs
                     + " · 부분" + (incrementalEncode ? "ON" : "OFF")
@@ -12147,7 +12627,8 @@ public class TurzxMonitorMain {
                     + " · " + (teslaDesign ? "신규" : "기존")
                     + (rotate180 ? " · 180°" : "")
                     + ptSfx
-                    + thSfx;
+                    + thSfx
+                    + trSfx;
         }
 
         /** Panel [－]/[＋] handler: applies immediately and restarts the measurement for the new combination. */
@@ -12188,8 +12669,11 @@ public class TurzxMonitorMain {
                 case 9:
                     powertrainMode = (powertrainMode + (dir >= 0 ? 1 : 2)) % 3;
                     break;
-                default:
+                case 10:
                     hudThemeMode = (hudThemeMode + (dir >= 0 ? 1 : 2)) % 3;
+                    break;
+                default:
+                    trafficMode = (trafficMode == TRAFFIC_WIDE) ? TRAFFIC_CLEAN : TRAFFIC_WIDE;
                     break;
             }
             FpsBench.restart(label(), System.currentTimeMillis());
@@ -12218,8 +12702,10 @@ public class TurzxMonitorMain {
                     return rotate180 ? 1 : 0;
                 case 9:
                     return powertrainMode;
-                default:
+                case 10:
                     return hudThemeMode;
+                default:
+                    return trafficMode;
             }
         }
 
@@ -12261,8 +12747,11 @@ public class TurzxMonitorMain {
                 case 9:
                     powertrainMode = (value == POWERTRAIN_EV || value == POWERTRAIN_ICE) ? value : POWERTRAIN_AUTO;
                     break;
-                default:
+                case 10:
                     hudThemeMode = (value == THEME_DARK || value == THEME_LIGHT) ? value : THEME_AUTO;
+                    break;
+                default:
+                    trafficMode = (value == TRAFFIC_WIDE) ? TRAFFIC_WIDE : TRAFFIC_CLEAN;
                     break;
             }
             FpsBench.restart(label(), System.currentTimeMillis());
@@ -12272,6 +12761,7 @@ public class TurzxMonitorMain {
         static boolean differsFrom(MonitorConfig c) {
             int pt = (c.powertrainMode == POWERTRAIN_EV || c.powertrainMode == POWERTRAIN_ICE) ? c.powertrainMode : POWERTRAIN_AUTO;
             int th = (c.hudThemeMode == THEME_DARK || c.hudThemeMode == THEME_LIGHT) ? c.hudThemeMode : THEME_AUTO;
+            int tm = (c.trafficMode == TRAFFIC_WIDE) ? TRAFFIC_WIDE : TRAFFIC_CLEAN;
             return jpegQuality != Math.max(50, Math.min(95, c.usbJpegQuality))
                     || targetFps != Math.max(2, Math.min(25, c.usbFps))
                     || panelFps != Math.max(0, Math.min(60, c.usbPanelFps))
@@ -12282,7 +12772,8 @@ public class TurzxMonitorMain {
                     || teslaDesign != c.hudDesignTesla
                     || rotate180 != (c.usbRotation == 90)
                     || powertrainMode != pt
-                    || hudThemeMode != th;
+                    || hudThemeMode != th
+                    || trafficMode != tm;
         }
     }
 
@@ -13069,6 +13560,7 @@ public class TurzxMonitorMain {
                         .append(", hud_design=").append(cfg.hudDesignTesla ? "tesla" : "classic")
                         .append(", powertrain_mode=").append(cfg.powertrainMode == POWERTRAIN_EV ? "ev" : (cfg.powertrainMode == POWERTRAIN_ICE ? "ice" : "auto"))
                         .append(", hud_theme=").append(cfg.hudThemeMode == THEME_DARK ? "dark" : (cfg.hudThemeMode == THEME_LIGHT ? "light" : "auto"))
+                        .append(", traffic_mode=").append(cfg.trafficMode == TRAFFIC_WIDE ? "wide" : "clean")
                         .append(", telemetry_poll_ms=").append(cfg.telemetryPollMs)
                         .append(", comma_ip=").append(cfg.commaIp)
                         .append(", auto_update=").append(cfg.autoUpdate)
@@ -15330,6 +15822,7 @@ public class TurzxMonitorMain {
         sb.append(",\"powertrain\":\"").append(ev.powertrainLabel(LiveTuning.powertrainMode)).append("\"");
         sb.append(",\"theme\":\"").append(LampProbe.isLightTheme(LiveTuning.hudThemeMode) ? "light" : "dark").append("\"");
         sb.append(",\"themeMode\":\"").append(LiveTuning.hudThemeMode == THEME_DARK ? "dark" : (LiveTuning.hudThemeMode == THEME_LIGHT ? "light" : "auto")).append("\"");
+        sb.append(",\"trafficMode\":\"").append(LiveTuning.trafficMode == TRAFFIC_WIDE ? "wide" : "clean").append("\"");
         sb.append(String.format(Locale.US, ",\"soc\":%.1f,\"bmsSoc\":%.1f,\"soh\":%.1f,\"remainKwh\":%.2f",
                 ev.getEffectiveSocPct(), ev.bmsSocPct, ev.sohPct, ev.remainEnergyKwh));
         sb.append(String.format(Locale.US, ",\"dteKm\":%d,\"dteOffDeltaKm\":%d,\"avgEcon\":%.1f",
@@ -17106,6 +17599,9 @@ public class TurzxMonitorMain {
                     else if ("light".equalsIgnoreCase(v) || "2".equals(v)) cfg.hudThemeMode = THEME_LIGHT;
                     else cfg.hudThemeMode = THEME_AUTO;
                 }
+                else if ("traffic_mode".equals(k)) {
+                    cfg.trafficMode = ("wide".equalsIgnoreCase(v) || "1".equals(v)) ? TRAFFIC_WIDE : TRAFFIC_CLEAN;
+                }
                 else if ("telemetry_poll_ms".equals(k)) cfg.telemetryPollMs = Math.max(50, Math.min(2000, parseIntSafe(v, 100)));
                 else if ("comma_ip".equals(k)) cfg.commaIp = v;
                 else if ("auto_update".equals(k)) cfg.autoUpdate = !"0".equals(v) && !"false".equalsIgnoreCase(v);
@@ -17158,6 +17654,7 @@ public class TurzxMonitorMain {
                     + "hud_design=" + (cfg.hudDesignTesla ? "tesla" : "classic") + "\n"
                     + "powertrain_mode=" + (cfg.powertrainMode == POWERTRAIN_EV ? "ev" : (cfg.powertrainMode == POWERTRAIN_ICE ? "ice" : "auto")) + "\n"
                     + "hud_theme=" + (cfg.hudThemeMode == THEME_DARK ? "dark" : (cfg.hudThemeMode == THEME_LIGHT ? "light" : "auto")) + "\n"
+                    + "traffic_mode=" + (cfg.trafficMode == TRAFFIC_WIDE ? "wide" : "clean") + "\n"
                     + "telemetry_poll_ms=" + cfg.telemetryPollMs + "\n"
                     + "comma_ip=" + (cfg.commaIp != null ? cfg.commaIp : "") + "\n"
                     + "auto_update=" + (cfg.autoUpdate ? 1 : 0) + "\n"
@@ -18614,9 +19111,10 @@ public class TurzxMonitorMain {
             assertTrue(LiveTuning.rotate180, "rotate: roundtrip");
             rcf.delete();
             LiveTuning.loadFrom(new MonitorConfig());
-            assertTrue(LiveTuning.ROW_LABELS.length == 11 && "화면 회전".equals(LiveTuning.ROW_LABELS[8])
-                    && "차종 모드".equals(LiveTuning.ROW_LABELS[9]) && "화면 테마".equals(LiveTuning.ROW_LABELS[10]),
-                    "rotate/pt/theme: row labels");
+            assertTrue(LiveTuning.ROW_LABELS.length == 12 && "화면 회전".equals(LiveTuning.ROW_LABELS[8])
+                    && "차종 모드".equals(LiveTuning.ROW_LABELS[9]) && "화면 테마".equals(LiveTuning.ROW_LABELS[10])
+                    && "주변 차량".equals(LiveTuning.ROW_LABELS[11]),
+                    "rotate/pt/theme/traffic: row labels");
             // v1.5.4: Navdy car sprites + radarState neighbour leads
             byte[] nmRaw = TurzxFrameRenderer.readJarAssetBytesPublic("navdy_meta.txt");
             TurzxFrameRenderer.TeslaHud.NavMeta nm = TurzxFrameRenderer.TeslaHud.parseNavMeta(nmRaw != null ? new String(nmRaw, UTF8) : null);
@@ -19306,6 +19804,115 @@ public class TurzxMonitorMain {
                 && TurzxFrameRenderer.TeslaHud.pdwLevelColor(1, true) != TurzxFrameRenderer.TeslaHud.pdwLevelColor(2, true)
                 && TurzxFrameRenderer.TeslaHud.pdwLevelColor(2, true) != TurzxFrameRenderer.TeslaHud.pdwLevelColor(3, true),
                 "Expected distinct PDW colors across levels 0..3 for dark and light themes");
+
+        // Verify traffic mode config persistence, LiveTuning row 11, and TeslaHud TrafficTracker smoothing/hysteresis
+        MonitorConfig trCfg = new MonitorConfig();
+        assertTrue(trCfg.trafficMode == TRAFFIC_CLEAN, "traffic cfg: default clean");
+        try {
+            File trFile = File.createTempFile("turzx_cfg_traffic", ".conf");
+            trFile.deleteOnExit();
+            trFile.delete();
+            trCfg.trafficMode = TRAFFIC_WIDE;
+            saveMonitorConfig(trFile, trCfg);
+            assertTrue(loadMonitorConfig(trFile).trafficMode == TRAFFIC_WIDE, "traffic cfg: wide roundtrip");
+            trCfg.trafficMode = TRAFFIC_CLEAN;
+            trFile.delete();
+            saveMonitorConfig(trFile, trCfg);
+            assertTrue(loadMonitorConfig(trFile).trafficMode == TRAFFIC_CLEAN, "traffic cfg: clean roundtrip");
+            trFile.delete();
+        } catch (java.io.IOException ioe) {
+            throw new RuntimeException(ioe);
+        }
+
+        LiveTuning.loadFrom(new MonitorConfig());
+        assertTrue(LiveTuning.trafficMode == TRAFFIC_CLEAN && "깔끔형".equals(LiveTuning.valueText(11)),
+                "traffic tuning: default clean");
+        LiveTuning.adjust(11, +1);
+        assertTrue(LiveTuning.trafficMode == TRAFFIC_WIDE && "광역형".equals(LiveTuning.valueText(11))
+                && LiveTuning.label().endsWith(" · 광역"), "traffic tuning: clean -> wide");
+        LiveTuning.select(11, TRAFFIC_CLEAN);
+        assertTrue(LiveTuning.trafficMode == TRAFFIC_CLEAN, "traffic tuning: select clean");
+        LiveTuning.select(11, TRAFFIC_WIDE);
+        assertTrue(LiveTuning.differsFrom(new MonitorConfig())
+                && formatTelemetryJson(new TelemetrySnapshot()).contains("\"trafficMode\":\"wide\""),
+                "traffic tuning: differsFrom & /status.json wide");
+        LiveTuning.loadFrom(new MonitorConfig());
+
+        TurzxFrameRenderer.TeslaHud.TrafficTracker tt = new TurzxFrameRenderer.TeslaHud.TrafficTracker(3.6f);
+        TurzxFrameRenderer.TeslaHud.TrafficTracker.Track[] tOut = new TurzxFrameRenderer.TeslaHud.TrafficTracker.Track[16];
+        assertTrue(TurzxFrameRenderer.TeslaHud.TrafficTracker.isFilteredTarget(70, "D", -15.0f)
+                && !TurzxFrameRenderer.TeslaHud.TrafficTracker.isFilteredTarget(5, "R", -1.6f)
+                && TurzxFrameRenderer.TeslaHud.TrafficTracker.isFilteredTarget(80, "D", 1.0f)
+                && !TurzxFrameRenderer.TeslaHud.TrafficTracker.isFilteredTarget(12, "D", 0.2f),
+                "traffic tracker: oncoming/stationary filters");
+        int yIdx = TurzxFrameRenderer.TeslaHud.TrafficTracker.hysteresisYawIndex(1.05, -1);
+        assertTrue(yIdx == 13
+                && TurzxFrameRenderer.TeslaHud.TrafficTracker.hysteresisYawIndex(0.95, yIdx) == 13
+                && TurzxFrameRenderer.TeslaHud.TrafficTracker.hysteresisYawIndex(-1.2, yIdx) == 11,
+                "traffic tracker: yaw hysteresis");
+        float[] testPitches = new float[]{2.5f, 5.0f, 8.0f};
+        assertTrue(TurzxFrameRenderer.TeslaHud.TrafficTracker.hysteresisPitchSet(testPitches, 3.8f, 0) == 0
+                && TurzxFrameRenderer.TeslaHud.TrafficTracker.hysteresisPitchSet(testPitches, 5.2f, 0) == 1,
+                "traffic tracker: pitch hysteresis");
+
+        long ttMs = 1000L;
+        tt.update(0.05f, ttMs, 80, "D", true, 30f, 0f, new float[]{20f, -3.6f, 0f, 22f}, ttMs, true, TRAFFIC_CLEAN);
+        assertTrue(tt.getVisibleTracks(tOut) == 0, "traffic tracker: single-frame spike suppressed");
+        for (int i = 0; i < 4; i++) {
+            ttMs += 50L;
+            tt.update(0.05f, ttMs, 80, "D", true, 30f, 0f, new float[0], ttMs, true, TRAFFIC_CLEAN);
+        }
+        assertTrue(tt.getVisibleTracks(tOut) == 0, "traffic tracker: dropped spike stays hidden");
+
+        tt.reset();
+        ttMs = 5000L;
+        for (int i = 0; i < 12; i++) {
+            ttMs += 50L;
+            float[] raw = new float[]{
+                    20f, -3.6f, 0f, 22f,
+                    21f, -3.8f, -0.2f, 22.5f,  // duplicate -> merged
+                    30f, 0.2f, 0f, 22f,         // overlaps lead -> suppressed
+                    44f, -7.2f, 0f, 24f,        // 2nd lane -> hidden in CLEAN
+                    75f, 3.6f, 0f, 23f,         // far -> hidden in CLEAN
+                    25f, 3.6f, 0f, -18f         // oncoming -> suppressed
+            };
+            tt.update(0.05f, ttMs, 80, "D", true, 30f, 0f, raw, ttMs, true, TRAFFIC_CLEAN);
+        }
+        assertTrue(tt.getVisibleTracks(tOut) == 1 && tOut[0].visAlpha > 0.7f,
+                "traffic tracker: CLEAN deduplicates/filters and fades in");
+        float tMinY = 99f, tMaxY = -99f;
+        for (int i = 0; i < 30; i++) {
+            ttMs += 50L;
+            float noise = (i % 2 == 0) ? 0.45f : -0.45f;
+            tt.update(0.05f, ttMs, 80, "D", true, 30f, 0f, new float[]{20.5f, -3.6f + noise, 0f, 22f}, ttMs, true, TRAFFIC_CLEAN);
+            tt.getVisibleTracks(tOut);
+            if (tOut[0].y < tMinY) tMinY = tOut[0].y;
+            if (tOut[0].y > tMaxY) tMaxY = tOut[0].y;
+        }
+        assertTrue((tMaxY - tMinY) < 0.25f, "traffic tracker: lateral noise damped (" + tMinY + ".." + tMaxY + ")");
+        for (int i = 0; i < 4; i++) {
+            ttMs += 50L;
+            tt.update(0.05f, ttMs, 80, "D", true, 30f, 0f, new float[0], ttMs, true, TRAFFIC_CLEAN);
+        }
+        assertTrue(tt.getVisibleTracks(tOut) == 1, "traffic tracker: coasts brief 0.2s drop");
+        for (int i = 0; i < 20; i++) {
+            ttMs += 50L;
+            tt.update(0.05f, ttMs, 80, "D", true, 30f, 0f, new float[0], ttMs, true, TRAFFIC_CLEAN);
+        }
+        assertTrue(tt.getVisibleTracks(tOut) == 0, "traffic tracker: fades out after miss");
+
+        tt.reset();
+        ttMs = 20000L;
+        for (int i = 0; i < 10; i++) {
+            ttMs += 50L;
+            float[] raw = new float[]{
+                    20f, -3.6f, 0f, 22f,
+                    44f, -7.2f, 0f, 24f,
+                    75f, 3.6f, 0f, 23f
+            };
+            tt.update(0.05f, ttMs, 80, "D", true, 30f, 0f, raw, ttMs, true, TRAFFIC_WIDE);
+        }
+        assertTrue(tt.getVisibleTracks(tOut) == 3, "traffic tracker: WIDE shows 1st/2nd lane + far");
 
         System.out.println("[TurzxMonitor] All TURZX DES-CBC USB + Chromium 1:1 HUD Assets + 4-Domain Telemetry + CVS1 + DATC + Media + GitHub OTA + DebugManager self-tests passed.");
     }
