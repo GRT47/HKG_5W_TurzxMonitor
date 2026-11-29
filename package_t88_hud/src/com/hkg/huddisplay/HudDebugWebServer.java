@@ -29,7 +29,7 @@ public final class HudDebugWebServer {
     public static final int PORT = 8768;
 
     public interface Listener {
-        void onApplyAppConfig(String mode, Integer theme, Integer pt, Boolean car3d, Integer carColor, Boolean statusPill);
+        void onApplyAppConfig(String mode, Integer theme, Integer pt, Boolean car3d, Integer carColor, Boolean statusPill, Integer trafficMode);
         void onManualStateUpdated();
         void onCameraPreset(String preset, float yawDeg, float pitchDeg);
         JSONObject readAppConfigJson();
@@ -352,6 +352,7 @@ public final class HudDebugWebServer {
         Boolean car3d = j.has("car3d") ? Boolean.valueOf(j.optBoolean("car3d")) : null;
         Integer carColor = j.has("carColor") ? Integer.valueOf(j.optInt("carColor")) : null;
         Boolean statusPill = j.has("statusPill") ? Boolean.valueOf(j.optBoolean("statusPill")) : null;
+        Integer trafficMode = parseTrafficMode(j);
 
         boolean simChanged = false;
         synchronized (lock) {
@@ -405,7 +406,7 @@ public final class HudDebugWebServer {
                 showTraffic = true; simChanged = true;
             }
             if (j.has("trafficLaneOffset")) {
-                trafficLaneOffset = (float) Math.max(2.4, Math.min(5.0, j.optDouble("trafficLaneOffset")));
+                trafficLaneOffset = (float) Math.max(2.4, Math.min(8.0, j.optDouble("trafficLaneOffset")));
                 showTraffic = true; simChanged = true;
             }
 
@@ -486,8 +487,8 @@ public final class HudDebugWebServer {
         }
 
         if (listener != null) {
-            if (mode != null || theme != null || pt != null || car3d != null || carColor != null || statusPill != null) {
-                listener.onApplyAppConfig(mode, theme, pt, car3d, carColor, statusPill);
+            if (mode != null || theme != null || pt != null || car3d != null || carColor != null || statusPill != null || trafficMode != null) {
+                listener.onApplyAppConfig(mode, theme, pt, car3d, carColor, statusPill, trafficMode);
             }
             if (simChanged) {
                 listener.onManualStateUpdated();
@@ -499,7 +500,7 @@ public final class HudDebugWebServer {
         synchronized (lock) {
             if ("live".equals(name)) {
                 manualMode = false;
-                if (listener != null) listener.onApplyAppConfig("live", null, null, null, null, null);
+                if (listener != null) listener.onApplyAppConfig("live", null, null, null, null, null, null);
                 return;
             }
             manualMode = true;
@@ -610,7 +611,7 @@ public final class HudDebugWebServer {
                 wantTheme = Integer.valueOf(HudState.THEME_DARK);
             }
             if (listener != null) {
-                listener.onApplyAppConfig("manual", wantTheme, wantPt, null, null, null);
+                listener.onApplyAppConfig("manual", wantTheme, wantPt, null, null, null, null);
                 listener.onManualStateUpdated();
             }
         }
@@ -638,6 +639,13 @@ public final class HudDebugWebServer {
         if ("ev".equals(p)) return Integer.valueOf(HudState.PT_EV);
         if ("ice".equals(p)) return Integer.valueOf(HudState.PT_ICE);
         return Integer.valueOf(HudState.PT_AUTO);
+    }
+
+    private static Integer parseTrafficMode(JSONObject j) {
+        if (!j.has("trafficMode")) return null;
+        String tm = j.optString("trafficMode", "clean").toLowerCase(Locale.US);
+        if ("wide".equals(tm) || "1".equals(tm)) return Integer.valueOf(HudState.TRAFFIC_WIDE);
+        return Integer.valueOf(HudState.TRAFFIC_CLEAN);
     }
 
     private JSONObject buildStateJson() throws Exception {

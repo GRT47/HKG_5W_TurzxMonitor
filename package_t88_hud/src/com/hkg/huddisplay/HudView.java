@@ -38,6 +38,7 @@ public final class HudView extends View implements Choreographer.FrameCallback {
     private boolean showStatusPill = true;
     private boolean car3dEnabled = true;
     private int carColorId = 0;
+    private int trafficMode = HudState.TRAFFIC_CLEAN;
 
     private HudState latestSnap = new HudState();
     private final long startMs = SystemClock.uptimeMillis();
@@ -149,6 +150,13 @@ public final class HudView extends View implements Choreographer.FrameCallback {
     public void configure(boolean demo, boolean demoParked, int themeMode, int powertrainMode,
                           boolean standbyOnScreenOff, boolean showStatusPill,
                           boolean car3dEnabled, int carColorId) {
+        configure(demo, demoParked, themeMode, powertrainMode, standbyOnScreenOff,
+                showStatusPill, car3dEnabled, carColorId, HudState.TRAFFIC_CLEAN);
+    }
+
+    public void configure(boolean demo, boolean demoParked, int themeMode, int powertrainMode,
+                          boolean standbyOnScreenOff, boolean showStatusPill,
+                          boolean car3dEnabled, int carColorId, int trafficMode) {
         this.demoMode = demo;
         this.demoParked = demoParked;
         this.themeMode = themeMode;
@@ -157,6 +165,8 @@ public final class HudView extends View implements Choreographer.FrameCallback {
         this.showStatusPill = showStatusPill;
         this.car3dEnabled = car3dEnabled;
         this.carColorId = carColorId;
+        this.trafficMode = (trafficMode == HudState.TRAFFIC_WIDE) ? HudState.TRAFFIC_WIDE : HudState.TRAFFIC_CLEAN;
+        this.renderer.setTrafficMode(this.trafficMode);
         this.prevInit = false;
         this.vsyncSkipOdd = false;
         invalidate();

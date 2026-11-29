@@ -162,6 +162,13 @@
         </div>
       </div>
       <div class="row">
+        <span class="sub">주변 차량</span>
+        <div class="seg" id="trafficModeSeg">
+          <button class="btn sm" data-val="clean">깔끔형</button>
+          <button class="btn sm" data-val="wide">광역형</button>
+        </div>
+      </div>
+      <div class="row">
         <span class="sub">3D 니로 EV</span>
         <div class="seg" id="car3dSeg">
           <button class="btn sm" data-val="1">3D ON</button>
@@ -627,6 +634,7 @@ function render() {
   document.querySelectorAll('#modeSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.mode === a.mode));
   document.querySelectorAll('#themeSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.val === a.theme));
   document.querySelectorAll('#ptSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.val === a.pt));
+  document.querySelectorAll('#trafficModeSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.val === (a.trafficMode || 'clean')));
   document.querySelectorAll('#car3dSeg .btn').forEach(b => b.classList.toggle('active', (b.dataset.val === '1') === !!a.car3d));
   document.getElementById('pillBtn').classList.toggle('active', !!a.statusPill);
   document.querySelectorAll('#colorSwatches .swatch').forEach(el => el.classList.toggle('active', +el.dataset.col === a.carColor));
@@ -716,6 +724,7 @@ function wireEvents() {
   document.querySelectorAll('#modeSeg .btn').forEach(b => b.onclick = () => patchImmediate({mode: b.dataset.mode}));
   document.querySelectorAll('#themeSeg .btn').forEach(b => b.onclick = () => patchImmediate({theme: b.dataset.val}));
   document.querySelectorAll('#ptSeg .btn').forEach(b => b.onclick = () => patchImmediate({pt: b.dataset.val}));
+  document.querySelectorAll('#trafficModeSeg .btn').forEach(b => b.onclick = () => patchImmediate({trafficMode: b.dataset.val}));
   document.querySelectorAll('#car3dSeg .btn').forEach(b => b.onclick = () => patchImmediate({car3d: b.dataset.val === '1'}));
   document.querySelectorAll('#colorSwatches .swatch').forEach(el => el.onclick = () => patchImmediate({carColor: +el.dataset.col}));
 

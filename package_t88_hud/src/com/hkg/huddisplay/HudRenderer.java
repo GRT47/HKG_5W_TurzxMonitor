@@ -139,6 +139,21 @@ public final class HudRenderer {
     private float curChaseYawDeg = 0f;
     private float smoothLeadDist = 0f;
     private float smoothLeadY = 0f;
+    private float smoothLeadAccel = 0f;
+    private boolean prevHasLead = false;
+    private float leadCoastSec = 0f;
+    private float leadAlpha = 0f;
+    private boolean leadBrakeOn = false;
+    private int leadNavIdx = -1;
+    private int leadPitchIdx = -1;
+    private final TrafficTracker trafficTracker = new TrafficTracker(3.5f);
+    private final TrafficTracker.Track[] visTracks = new TrafficTracker.Track[16];
+    private int trafficMode = HudState.TRAFFIC_CLEAN;
+    private float[] navPitches = null;
+
+    public void setTrafficMode(int mode) {
+        this.trafficMode = (mode == HudState.TRAFFIC_WIDE) ? HudState.TRAFFIC_WIDE : HudState.TRAFFIC_CLEAN;
+    }
     private float smoothKw = 0f;
     private float smoothRpm = 0f;
     private boolean smoothInit = false;
@@ -549,6 +564,11 @@ public final class HudRenderer {
             smoothCurve = s.curveC2;
             smoothLeadDist = s.leadDistM;
             smoothLeadY = s.leadYRightM;
+            smoothLeadAccel = s.leadAccelMps2;
+            prevHasLead = s.hasLead && s.leadDistM > 0.5f;
+            leadAlpha = prevHasLead ? 1f : 0f;
+            leadCoastSec = 0f;
+            leadBrakeOn = prevHasLead && s.leadAccelMps2 < -1.6f;
             smoothKw = (float) s.totalKw;
             smoothRpm = Math.max(0, s.rpm);
         } else {
@@ -557,13 +577,65 @@ public final class HudRenderer {
             smoothSpeed += (s.speedKph - smoothSpeed) * aFast;
             smoothSteer += (s.steerDeg - smoothSteer) * aFast;
             smoothCurve += (s.curveC2 - smoothCurve) * aMed;
-            smoothLeadDist += (s.leadDistM - smoothLeadDist) * aMed;
-            smoothLeadY += (s.leadYRightM - smoothLeadY) * aMed;
+            if (s.hasLead && s.leadDistM > 0.5f) {
+                if (!prevHasLead || Math.abs(s.leadDistM - smoothLeadDist) > 15f) {
+                    smoothLeadDist = s.leadDistM;
+                    smoothLeadY = s.leadYRightM;
+                    smoothLeadAccel = s.leadAccelMps2;
+                } else {
+                    float aLeadD = 1f - (float) Math.exp(-dt * 8.0f);
+                    float aLeadY = 1f - (float) Math.exp(-dt * 5.5f);
+                    float aLeadA = 1f - (float) Math.exp(-dt * 6.0f);
+                    smoothLeadDist += (s.leadDistM - smoothLeadDist) * aLeadD;
+                    float ldy = s.leadYRightM - smoothLeadY;
+                    if (Math.abs(ldy) > 0.08f) {
+                        smoothLeadY += Math.signum(ldy) * (Math.abs(ldy) - 0.04f) * aLeadY;
+                    }
+                    smoothLeadAccel += (s.leadAccelMps2 - smoothLeadAccel) * aLeadA;
+                }
+                if (smoothLeadAccel < -1.6f) leadBrakeOn = true;
+                else if (smoothLeadAccel > -0.9f) leadBrakeOn = false;
+                leadCoastSec = 0f;
+                leadAlpha = Math.min(1f, leadAlpha + dt / 0.22f);
+                prevHasLead = true;
+            } else {
+                leadCoastSec += dt;
+                if (leadCoastSec > 0.25f) {
+                    leadAlpha = Math.max(0f, leadAlpha - dt / 0.22f);
+                }
+                if (leadAlpha <= 0.005f) {
+                    prevHasLead = false;
+                    leadNavIdx = -1;
+                    leadPitchIdx = -1;
+                }
+            }
             smoothKw += ((float) s.totalKw - smoothKw) * aMed;
             if (s.rpm >= 0) smoothRpm += (s.rpm - smoothRpm) * aMed;
         }
         String gearNow = (s.gearPos != null && !s.gearPos.isEmpty()) ? s.gearPos : "D";
         boolean parkedNow = "P".equals(gearNow) || forceParkView;
+        if (parkedNow) {
+            trafficTracker.reset();
+            prevHasLead = false;
+            leadAlpha = 0f;
+            leadCoastSec = 0f;
+            leadNavIdx = -1;
+            leadPitchIdx = -1;
+        } else {
+            trafficTracker.update(
+                    dt,
+                    System.currentTimeMillis(),
+                    Math.max(0, Math.round(smoothSpeed)),
+                    gearNow,
+                    leadAlpha > 0.01f && smoothLeadDist > 0.5f,
+                    smoothLeadDist,
+                    smoothLeadY,
+                    s.trafficLeads,
+                    s.trafficMs,
+                    s.commaConnected || s.commaDirectConnected,
+                    trafficMode
+            );
+        }
         if (!parkAnimInit) {
             parkAnimInit = true;
             for (int i = 0; i < 6; i++) {
@@ -1858,7 +1930,7 @@ public final class HudRenderer {
         }
 
         // 3. Ego Autopilot path carpet (3D metric [-1.62m..+1.62m] along curve)
-        boolean hasLead = s.hasLead && smoothLeadDist > 0.5f;
+        boolean hasLead = leadAlpha > 0.01f && smoothLeadDist > 0.5f;
         float leadS = 2.2f + (hasLead ? (smoothLeadDist <= 30f ? smoothLeadDist : 30f + (smoothLeadDist - 30f) * 0.7f) : 0f);
         boolean crit = hasLead && smoothLeadDist <= 12f, close = hasLead && smoothLeadDist <= 18f;
         if ("D".equals(gear) || "R".equals(gear)) {
@@ -1872,31 +1944,27 @@ public final class HudRenderer {
             drawFeatheredPath3d(c, m, vx, vy, vw, vh, curve, sEnd, hasLead, rgb, coreRgb, aMax);
         }
 
-        // 4. Neighboring vehicles + lead vehicle sorted farthest-first by 3D clip depth
-        long nowMs = System.currentTimeMillis();
-        float[] tr = ((s.commaConnected || s.commaDirectConnected) && s.trafficLeads != null && nowMs - s.trafficMs < 1500L)
-                ? s.trafficLeads : new float[0];
-        int n = hasLead ? 1 : 0;
-        for (int i = 0; i + 3 < tr.length; i += 4) if (!isStationaryTarget(spd, tr[i + 3])) n++;
-        float[] wxA = new float[n], wzA = new float[n], yawA = new float[n], cwA = new float[n], uA = new float[n], vA = new float[n];
+        // 4. Stabilized neighboring vehicles + lead vehicle sorted farthest-first by 3D clip depth
+        int trCount = trafficTracker.getVisibleTracks(visTracks);
+        int n = (hasLead ? 1 : 0) + trCount;
+        float[] wxA = new float[n], wzA = new float[n], yawA = new float[n], cwA = new float[n], alphaA = new float[n];
         int[] clA = new int[n];
         boolean[] isLeadA = new boolean[n];
+        TrafficTracker.Track[] trackA = new TrafficTracker.Track[n];
         int cnt = 0;
-        for (int i = 0; i + 3 < tr.length; i += 4) {
-            if (isStationaryTarget(spd, tr[i + 3])) continue;
-            float d = tr[i], y = tr[i + 1];
-            float sv = 2.2f + (d <= 30f ? d : 30f + (d - 30f) * 0.7f);
+        for (int i = 0; i < trCount; i++) {
+            TrafficTracker.Track trk = visTracks[i];
+            float d = trk.d, y = trk.y;
+            float sv = 2.2f + (d >= 0f ? (d <= 30f ? d : 30f + (d - 30f) * 0.7f) : d);
             float th = curve * sv;
             float wx = 0.5f * curve * sv * sv + y * (float) Math.cos(th);
             float wz = -sv + y * (float) Math.sin(th);
             float cw = m[3]*wx + m[7]*0f + m[11]*wz + m[15];
             if (cw < 1.2f) continue;
-            float cx = m[0]*wx + m[4]*0f + m[8]*wz + m[12];
-            float cy = m[1]*wx + m[5]*0f + m[9]*wz + m[13];
             wxA[cnt] = wx; wzA[cnt] = wz; yawA[cnt] = th; cwA[cnt] = cw;
-            uA[cnt] = vx + vw * (0.5f + 0.5f * cx / cw);
-            vA[cnt] = vy + vh * (0.5f - 0.5f * cy / cw);
-            clA[cnt] = tr[i + 2] < -1.5f ? 2 : (s.headLamp ? 1 : 0);
+            alphaA[cnt] = trk.visAlpha;
+            clA[cnt] = trk.brakeOn ? 2 : (s.headLamp ? 1 : 0);
+            trackA[cnt] = trk;
             cnt++;
         }
         if (hasLead) {
@@ -1905,12 +1973,9 @@ public final class HudRenderer {
             float wz = -sv + y * (float) Math.sin(th);
             float cw = m[3]*wx + m[7]*0f + m[11]*wz + m[15];
             if (cw >= 1.2f) {
-                float cx = m[0]*wx + m[4]*0f + m[8]*wz + m[12];
-                float cy = m[1]*wx + m[5]*0f + m[9]*wz + m[13];
                 wxA[cnt] = wx; wzA[cnt] = wz; yawA[cnt] = th; cwA[cnt] = cw;
-                uA[cnt] = vx + vw * (0.5f + 0.5f * cx / cw);
-                vA[cnt] = vy + vh * (0.5f - 0.5f * cy / cw);
-                clA[cnt] = s.leadAccelMps2 < -1.5f ? 2 : (s.headLamp ? 1 : 0);
+                alphaA[cnt] = leadAlpha;
+                clA[cnt] = leadBrakeOn ? 2 : (s.headLamp ? 1 : 0);
                 isLeadA[cnt] = true;
                 cnt++;
             }
@@ -1922,10 +1987,10 @@ public final class HudRenderer {
                 tf = wzA[j]; wzA[j] = wzA[j-1]; wzA[j-1] = tf;
                 tf = yawA[j]; yawA[j] = yawA[j-1]; yawA[j-1] = tf;
                 tf = cwA[j]; cwA[j] = cwA[j-1]; cwA[j-1] = tf;
-                tf = uA[j]; uA[j] = uA[j-1]; uA[j-1] = tf;
-                tf = vA[j]; vA[j] = vA[j-1]; vA[j-1] = tf;
+                tf = alphaA[j]; alphaA[j] = alphaA[j-1]; alphaA[j-1] = tf;
                 int ti = clA[j]; clA[j] = clA[j-1]; clA[j-1] = ti;
                 boolean tb = isLeadA[j]; isLeadA[j] = isLeadA[j-1]; isLeadA[j-1] = tb;
+                TrafficTracker.Track tt = trackA[j]; trackA[j] = trackA[j-1]; trackA[j-1] = tt;
             }
         }
 
@@ -1942,7 +2007,9 @@ public final class HudRenderer {
             while (relDeg > 180.0) relDeg -= 360.0;
             while (relDeg < -180.0) relDeg += 360.0;
 
-            float alpha = Math.max(0.35f, Math.min(1f, 1.25f - cw / 115f));
+            float depthAlpha = Math.max(0.35f, Math.min(1f, 1.25f - cw / 115f));
+            float alpha = depthAlpha * alphaA[i];
+            if (alpha <= 0.01f) continue;
             boolean drewNav = false;
             if (nav && Math.abs(relDeg) <= 25.0 && elevDeg <= 19f) {
                 float rx = wx - 2.10f * (float) Math.sin(th);
@@ -1954,8 +2021,17 @@ public final class HudRenderer {
                     float ru = vx + vw * (0.5f + 0.5f * rcx / rcw);
                     float rv = vy + vh * (0.5f - 0.5f * rcy / rcw);
                     float pxPerM = (0.5f * vw * Math.abs(camProjScaleX)) / rcw;
-                    int nIdx = Math.max(0, Math.min(24, (int) Math.round(relDeg / 2.0) + 12));
-                    NavSprite sp = navSets[navSetFor(navSets, elevDeg)][nIdx];
+                    TrafficTracker.Track trk = trackA[i];
+                    int nIdx = TrafficTracker.hysteresisYawIndex(relDeg, trk != null ? trk.lastNavIdx : leadNavIdx);
+                    int pIdx = TrafficTracker.hysteresisPitchSet(navPitches, elevDeg, trk != null ? trk.lastPitchIdx : leadPitchIdx);
+                    if (trk != null) {
+                        trk.lastNavIdx = nIdx;
+                        trk.lastPitchIdx = pIdx;
+                    } else {
+                        leadNavIdx = nIdx;
+                        leadPitchIdx = pIdx;
+                    }
+                    NavSprite sp = navSets[pIdx][nIdx];
                     Paint tp = isLeadA[i] ? (lightTheme ? pTintLeadLight : pTintLead) : (lightTheme ? pTintOtherLight : pTintOther);
                     drawNav(c, sp, ru, rv, pxPerM / sp.ppm, tp, clA[i], alpha);
                     drewNav = true;
@@ -1979,8 +2055,8 @@ public final class HudRenderer {
             String t = Math.round(smoothLeadDist) + " m";
             float size = vw / 30f;
             float tw = measure(t, size, true);
-            text(c, t, tagX - tw / 2f, tagY, size, true,
-                    themeColor(crit ? 0xFFFF4D63 : (close ? 0xFFF5A623 : 0xFFC9CBD1), lightTheme));
+            int tagCol = themeColor(crit ? 0xFFFF4D63 : (close ? 0xFFF5A623 : 0xFFC9CBD1), lightTheme);
+            text(c, t, tagX - tw / 2f, tagY, size, true, withAlpha(tagCol, leadAlpha));
         }
     }
 
@@ -2153,7 +2229,7 @@ public final class HudRenderer {
         }
         pFill.setShader(null);
 
-        boolean hasLead = s.hasLead && smoothLeadDist > 0.5f;
+        boolean hasLead = leadAlpha > 0.01f && smoothLeadDist > 0.5f;
         float leadX = hasLead ? camX(egoD, smoothLeadDist) : 0f;
         boolean crit = hasLead && smoothLeadDist <= 12f, close = hasLead && smoothLeadDist <= 18f;
         if ("D".equals(gear) || "R".equals(gear)) {
@@ -2208,47 +2284,67 @@ public final class HudRenderer {
             }
         }
 
-        long nowMs = System.currentTimeMillis();
-        float[] tr = ((s.commaConnected || s.commaDirectConnected) && s.trafficLeads != null && nowMs - s.trafficMs < 1500L)
-                ? s.trafficLeads : new float[0];
-        int n = hasLead ? 1 : 0;
-        for (int i = 0; i + 3 < tr.length; i += 4) if (!isStationaryTarget(spd, tr[i + 3])) n++;
-        float[] cx = new float[n], cy = new float[n];
+        int trCount = trafficTracker.getVisibleTracks(visTracks);
+        int n = (hasLead ? 1 : 0) + trCount;
+        float[] cx = new float[n], cy = new float[n], alphaA = new float[n];
         int[] cl = new int[n];
         boolean[] isLead = new boolean[n];
+        TrafficTracker.Track[] trackA = new TrafficTracker.Track[n];
         int m = 0;
-        for (int i = 0; i + 3 < tr.length; i += 4) {
-            if (isStationaryTarget(spd, tr[i + 3])) continue;
-            cx[m] = camX(egoD, tr[i]);
-            cy[m] = tr[i + 1];
-            cl[m] = tr[i + 2] < -1.5f ? 2 : (s.headLamp ? 1 : 0);
+        for (int i = 0; i < trCount; i++) {
+            TrafficTracker.Track trk = visTracks[i];
+            if (trk.d < 0.5f) continue;
+            cx[m] = camX(egoD, trk.d);
+            cy[m] = trk.y;
+            alphaA[m] = trk.visAlpha;
+            cl[m] = trk.brakeOn ? 2 : (s.headLamp ? 1 : 0);
+            trackA[m] = trk;
             m++;
         }
         if (hasLead) {
             cx[m] = leadX;
             cy[m] = smoothLeadY;
-            cl[m] = s.leadAccelMps2 < -1.5f ? 2 : (s.headLamp ? 1 : 0);
+            alphaA[m] = leadAlpha;
+            cl[m] = leadBrakeOn ? 2 : (s.headLamp ? 1 : 0);
             isLead[m] = true;
+            m++;
         }
-        for (int i = 1; i < n; i++) {
+        for (int i = 1; i < m; i++) {
             for (int j = i; j > 0 && cx[j] > cx[j - 1]; j--) {
                 float tf = cx[j]; cx[j] = cx[j - 1]; cx[j - 1] = tf;
                 tf = cy[j]; cy[j] = cy[j - 1]; cy[j - 1] = tf;
+                tf = alphaA[j]; alphaA[j] = alphaA[j - 1]; alphaA[j - 1] = tf;
                 int ti = cl[j]; cl[j] = cl[j - 1]; cl[j - 1] = ti;
                 boolean tb = isLead[j]; isLead[j] = isLead[j - 1]; isLead[j - 1] = tb;
+                TrafficTracker.Track tt = trackA[j]; trackA[j] = trackA[j - 1]; trackA[j - 1] = tt;
             }
         }
 
         boolean nav = navReady();
         float tagX = 0f, tagY = 0f;
         boolean tag = false;
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < m; i++) {
             float x = cx[i], y = cy[i], gx = camU(x, y), gy = camV(x);
             float top;
             if (nav) {
                 float elev = (float) Math.toDegrees(Math.atan2(camH, x));
-                NavSprite sp = navSets[navSetFor(navSets, elev)][navIndex(x, y, curve, camBendPivot, camChaseSlope)];
-                float alpha = Math.max(0.35f, Math.min(1f, 1.3f - (x - egoD) / 90f));
+                float r = (camChaseSlope == 0f) ? Math.max(0f, x - camBendPivot) : (x - camBendPivot);
+                float bend = camChaseSlope * r + curve * r * r * 0.5f;
+                double roadYaw = Math.atan(camChaseSlope + curve * r);
+                double relDeg = Math.toDegrees(Math.atan2(y + bend, x) - roadYaw);
+                TrafficTracker.Track trk = trackA[i];
+                int nIdx = TrafficTracker.hysteresisYawIndex(relDeg, trk != null ? trk.lastNavIdx : leadNavIdx);
+                int pIdx = TrafficTracker.hysteresisPitchSet(navPitches, elev, trk != null ? trk.lastPitchIdx : leadPitchIdx);
+                if (trk != null) {
+                    trk.lastNavIdx = nIdx;
+                    trk.lastPitchIdx = pIdx;
+                } else {
+                    leadNavIdx = nIdx;
+                    leadPitchIdx = pIdx;
+                }
+                NavSprite sp = navSets[pIdx][nIdx];
+                float alpha = Math.max(0.35f, Math.min(1f, 1.3f - (x - egoD) / 90f)) * alphaA[i];
+                if (alpha <= 0.01f) continue;
                 Paint tp = isLead[i] ? (lightTheme ? pTintLeadLight : pTintLead) : (lightTheme ? pTintOtherLight : pTintOther);
                 top = drawNav(c, sp, gx, gy, (kx / x) / sp.ppm, tp, cl[i], alpha);
             } else if (leadCar != null) {
@@ -2268,8 +2364,8 @@ public final class HudRenderer {
             String t = Math.round(smoothLeadDist) + " m";
             float size = vw / 30f;
             float tw = measure(t, size, true);
-            text(c, t, tagX - tw / 2f, tagY - vw / 120f, size, true,
-                    themeColor(crit ? 0xFFFF4D63 : (close ? 0xFFF5A623 : 0xFFC9CBD1), lightTheme));
+            int tagCol = themeColor(crit ? 0xFFFF4D63 : (close ? 0xFFF5A623 : 0xFFC9CBD1), lightTheme);
+            text(c, t, tagX - tw / 2f, tagY - vw / 120f, size, true, withAlpha(tagCol, leadAlpha));
         }
 
         if (!drawEgo) return;
@@ -3421,5 +3517,9 @@ public final class HudRenderer {
             } catch (NumberFormatException ignored) {}
         }
         navSets = bySet.values().toArray(new NavSprite[0][]);
+        navPitches = new float[navSets.length];
+        for (int i = 0; i < navSets.length; i++) {
+            navPitches[i] = navSets[i][0].pitch;
+        }
     }
 }

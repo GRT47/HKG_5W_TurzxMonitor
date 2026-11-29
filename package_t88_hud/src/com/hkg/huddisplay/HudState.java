@@ -19,6 +19,9 @@ public final class HudState {
     public static final int THEME_DARK = 1;
     public static final int THEME_LIGHT = 2;
 
+    public static final int TRAFFIC_CLEAN = 0;
+    public static final int TRAFFIC_WIDE = 1;
+
     public static final int TBT_STRAIGHT = 0;
     public static final int TBT_LEFT = 1;
     public static final int TBT_RIGHT = 2;
@@ -618,7 +621,9 @@ public final class HudState {
                     (float) (20.0 + Math.sin(tSec * 0.45) * 3.0), -3.5f, 0.1f, 22f,
                     (float) (54.0 + Math.cos(tSec * 0.3) * 4.0), -3.6f, 0.0f, 23f,
                     (float) (15.5 + Math.cos(tSec * 0.55) * 2.5), 3.6f, 0.0f, 21f,
-                    38.0f, 3.5f, -0.3f, 20f
+                    38.0f, 3.5f, -0.3f, 20f,
+                    (float) (44.0 + Math.sin(tSec * 0.35) * 2.5), -7.0f, 0.0f, 24f,
+                    (float) (56.0 + Math.cos(tSec * 0.25) * 2.5), 7.0f, 0.0f, 22f
             };
             s.trafficMs = System.currentTimeMillis();
         }

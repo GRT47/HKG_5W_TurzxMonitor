@@ -57,6 +57,7 @@ public final class MainActivity extends Activity {
     public static final String KEY_STATUS_PILL = "show_status_pill";
     public static final String KEY_CAR3D = "car3d_enabled";
     public static final String KEY_CAR3D_COLOR = "car3d_color";
+    public static final String KEY_TRAFFIC_MODE = "traffic_mode";
     public static final String KEY_AUTO_UPDATE = "auto_update";
     public static final String KEY_UPDATE_REPO = "update_repo";
     public static final String KEY_UPDATE_BRANCH = "update_branch";
@@ -214,7 +215,8 @@ public final class MainActivity extends Activity {
         debugWebServer = new HudDebugWebServer(getAssets(), new HudDebugWebServer.Listener() {
             @Override
             public void onApplyAppConfig(final String mode, final Integer theme, final Integer pt,
-                                         final Boolean car3d, final Integer carColor, final Boolean statusPill) {
+                                         final Boolean car3d, final Integer carColor, final Boolean statusPill,
+                                         final Integer trafficMode) {
                 uiHandler.post(new Runnable() {
                     @Override
                     public void run() {
@@ -242,6 +244,11 @@ public final class MainActivity extends Activity {
                         if (car3d != null) { ed.putBoolean(KEY_CAR3D, car3d.booleanValue()); changed = true; }
                         if (carColor != null) { ed.putInt(KEY_CAR3D_COLOR, Math.max(0, Math.min(4, carColor.intValue()))); changed = true; }
                         if (statusPill != null) { ed.putBoolean(KEY_STATUS_PILL, statusPill.booleanValue()); changed = true; }
+                        if (trafficMode != null) {
+                            int tm = (trafficMode.intValue() == HudState.TRAFFIC_WIDE) ? HudState.TRAFFIC_WIDE : HudState.TRAFFIC_CLEAN;
+                            ed.putInt(KEY_TRAFFIC_MODE, tm);
+                            changed = true;
+                        }
                         if (changed) ed.apply();
                         if (hudView != null) hudView.setManualMode(manualModeActive);
                         applyConfigToRuntime();
@@ -300,6 +307,8 @@ public final class MainActivity extends Activity {
                     app.put("car3d", prefs.getBoolean(KEY_CAR3D, true));
                     app.put("carColor", prefs.getInt(KEY_CAR3D_COLOR, 0));
                     app.put("statusPill", prefs.getBoolean(KEY_STATUS_PILL, true));
+                    int tm = prefs.getInt(KEY_TRAFFIC_MODE, HudState.TRAFFIC_CLEAN);
+                    app.put("trafficMode", tm == HudState.TRAFFIC_WIDE ? "wide" : "clean");
                 } catch (Throwable ignored) {
                 }
                 return app;
@@ -421,6 +430,13 @@ public final class MainActivity extends Activity {
             ed.putInt(KEY_CAR3D_COLOR, cid);
             changed = true;
         }
+        String trafficModeStr = intent.getStringExtra("traffic_mode");
+        if (trafficModeStr != null) {
+            int tm = ("wide".equalsIgnoreCase(trafficModeStr) || "1".equals(trafficModeStr))
+                    ? HudState.TRAFFIC_WIDE : HudState.TRAFFIC_CLEAN;
+            ed.putInt(KEY_TRAFFIC_MODE, tm);
+            changed = true;
+        }
         if (changed) ed.apply();
     }
 
@@ -433,13 +449,14 @@ public final class MainActivity extends Activity {
         boolean pill = prefs.getBoolean(KEY_STATUS_PILL, true);
         boolean car3d = prefs.getBoolean(KEY_CAR3D, true);
         int carColor = prefs.getInt(KEY_CAR3D_COLOR, 0);
+        int trafficMode = prefs.getInt(KEY_TRAFFIC_MODE, HudState.TRAFFIC_CLEAN);
         String hubIp = prefs.getString(KEY_HUB_IP, "");
         String commaIp = prefs.getString(KEY_COMMA_IP, "");
         boolean commaDirect = prefs.getBoolean(KEY_COMMA_DIRECT, true);
 
         if (hudView != null) {
             hudView.setManualMode(manualModeActive);
-            hudView.configure(demo, parked, theme, pt, standby, pill, car3d, carColor);
+            hudView.configure(demo, parked, theme, pt, standby, pill, car3d, carColor, trafficMode);
         }
         if (car3dView != null) {
             car3dView.setVisibility(car3d ? View.VISIBLE : View.INVISIBLE);
@@ -790,6 +807,19 @@ public final class MainActivity extends Activity {
         rgPt.check(curPt == HudState.PT_EV ? 21 : (curPt == HudState.PT_ICE ? 22 : 20));
         root.addView(rgPt);
 
+        TextView trafficLbl = new TextView(this);
+        trafficLbl.setText("주변 차량 표시");
+        trafficLbl.setPadding(0, 10, 0, 4);
+        root.addView(trafficLbl);
+        final RadioGroup rgTraffic = new RadioGroup(this);
+        rgTraffic.setOrientation(RadioGroup.HORIZONTAL);
+        RadioButton rbTrClean = new RadioButton(this); rbTrClean.setText("깔끔형 (인접 1차로)"); rbTrClean.setId(40);
+        RadioButton rbTrWide = new RadioButton(this); rbTrWide.setText("광역형 (1~2차로)"); rbTrWide.setId(41);
+        rgTraffic.addView(rbTrClean); rgTraffic.addView(rbTrWide);
+        int curTraffic = prefs.getInt(KEY_TRAFFIC_MODE, HudState.TRAFFIC_CLEAN);
+        rgTraffic.check(curTraffic == HudState.TRAFFIC_WIDE ? 41 : 40);
+        root.addView(rgTraffic);
+
         final CheckBox cbCommaDirect = new CheckBox(this);
         cbCommaDirect.setText("콤마 3X WebSocket 직결 (초저지연 3D 주행)");
         cbCommaDirect.setChecked(prefs.getBoolean(KEY_COMMA_DIRECT, true));
@@ -934,6 +964,7 @@ public final class MainActivity extends Activity {
                     int p = pId == 21 ? HudState.PT_EV : (pId == 22 ? HudState.PT_ICE : HudState.PT_AUTO);
                     int cId = rgColor.getCheckedRadioButtonId();
                     int c = (cId >= 30 && cId <= 34) ? (cId - 30) : 0;
+                    int tm = rgTraffic.getCheckedRadioButtonId() == 41 ? HudState.TRAFFIC_WIDE : HudState.TRAFFIC_CLEAN;
                     String rSlug = etUpdateRepo.getText().toString().trim();
                     String bName = etUpdateBranch.getText().toString().trim();
                     if (rSlug.isEmpty()) rSlug = AppUpdater.DEFAULT_REPO;
@@ -945,6 +976,7 @@ public final class MainActivity extends Activity {
                             .putString(KEY_COMMA_IP, etComma.getText().toString().trim())
                             .putInt(KEY_THEME, t)
                             .putInt(KEY_PT, p)
+                            .putInt(KEY_TRAFFIC_MODE, tm)
                             .putBoolean(KEY_COMMA_DIRECT, cbCommaDirect.isChecked())
                             .putBoolean(KEY_AUTO_START, cbBoot.isChecked())
                             .putBoolean(KEY_STANDBY, cbStandby.isChecked())
