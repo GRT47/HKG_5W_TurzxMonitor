@@ -1,8 +1,8 @@
 {
   "package": "com.hkg.huddisplay",
-  "versionCode": 103,
-  "versionName": "1.0.3",
-  "apkUrl": "https://github.com/GRT47/HKG_5W_TurzxMonitor/releases/download/hud-v1.0.3/HkgHudDisplay.apk",
-  "sha256": "39dd646e5e4e5464bbd9b3f8484857c693be60ee2b58f1068daf140ba14d6040",
-  "notes": "3D 지면 6구역 주차센서(PDW) 초음파 아크·RCCA 후측방 경고·43° 주차 카메라·하단 경고 배너 및 :8768 웹 콘솔 주차센서 제어 추가"
+  "versionCode": 104,
+  "versionName": "1.0.4",
+  "apkUrl": "https://github.com/GRT47/HKG_5W_TurzxMonitor/releases/download/hud-v1.0.4/HkgHudDisplay.apk",
+  "sha256": "56fa46db8452af8a0972bf4b49b9137f480e728f0dbb0d71d3c4d94e078dce68",
+  "notes": "주차센서(PDW) 탑뷰·감지 구역 자동 확대, PDW 활성 시 제한속도/단속/TBT 숨김, 다중 주변 차량 트래커·스무딩 및 깔끔형/광역형 표시 모드 추가"
 }
