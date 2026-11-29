@@ -1,7 +1,7 @@
 {
   "package": "hkg.turzxmonitor",
-  "version": "1.5.20",
-  "sha256_jar": "d5e9140289f120729f5060d14731b0d0c8ba83a68e920547fca7b1289ae1a39a",
+  "version": "1.5.21",
+  "sha256_jar": "ee553d9da4b8f694ebf747f0e1cceb57595b4bf2889f35cb612a0ded6057d664",
   "sha256_daemon": "5f5c554690a1030f49744f4e64e88449e6674acc978f23d20e0da1733378da07",
   "sha256_launch": "90260e07e269d1240131cbd6c3fd3b244292febc20eb9bf0abcaf6d8577f53db",
   "repo": "GRT47/HKG_5W_TurzxMonitor"
