@@ -15258,8 +15258,6 @@ public class TurzxMonitorMain {
                 }
                 if (!Float.isNaN(vCruise) && vCruise > 0.0f && vCruise < 250.0f) {
                     target.carrotCruiseRaw = Math.round(vCruise);
-                } else {
-                    target.carrotCruiseRaw = 0;
                 }
                 String g = target.gearPos != null ? target.gearPos.trim().toUpperCase(Locale.US) : "";
                 boolean nonDrive = "P".equals(g) || "R".equals(g) || "N".equals(g);
@@ -19948,6 +19946,16 @@ public class TurzxMonitorMain {
         csBb.putFloat(20, 255.0f);
         assertTrue(decodeSingleCvs1Frame(csCancel, 0, csCancel.length, cSnap) && !cSnap.isCruiseEngaged() && cSnap.carrotCruiseKph == 0,
                 "v1.5.16 V_CRUISE_UNSET=255 suppressed");
+
+        csCancel[46] = 2; // D gear
+        csBb.putFloat(20, 80.0f);
+        decodeSingleCvs1Frame(csCancel, 0, csCancel.length, cSnap);
+        ctOn[8] = 0; // deprecated enabled=0
+        ctBb.putFloat(9, 0.0f); // deprecated vCruiseCluster=0
+        assertTrue(decodeSingleCvs1Frame(ctOn, 0, ctOn.length, cSnap)
+                && cSnap.isCruiseEngaged() && cSnap.carrotCruiseKph == 80,
+                "controlsState deprecated vCruise=0 must not flicker/clear carState cruise=80");
+        ctOn[8] = 1;
 
         ctBb.putFloat(9, 80.0f);
         decodeSingleCvs1Frame(ctOn, 0, ctOn.length, cSnap);
