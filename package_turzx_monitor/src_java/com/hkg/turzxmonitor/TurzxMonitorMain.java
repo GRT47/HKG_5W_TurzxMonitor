@@ -4459,12 +4459,11 @@ public class TurzxMonitorMain {
             /** Draw active telltales beside speed: parking brake (+ MIL on ICE). Headlight/high-beam removed in v1.5.16. */
             private static void drawTelltales(Object c, String speedText, boolean pbrake,
                                               boolean iceMode, boolean milOn) throws Exception {
-                float[] r0 = L.rect("ttHead"), r1 = L.rect("ttHigh"), r2 = L.rect("ttPbrake"), r3 = L.rect("ttMil");
+                float[] r2 = L.rect("ttPbrake"), r3 = L.rect("ttMil");
                 Field f = L.fields.get("speed");
-                if (r0 == null || r1 == null || r2 == null || f == null || pIcon == null) return;
+                if (r2 == null || f == null || pIcon == null) return;
                 float x0 = telltaleX(L, measure(fit(speedText, f.size, f.bold, f.maxW), f.size, f.bold));
-                float step = r1[0] - r0[0];
-                if (step <= 0f) step = r2[2] * 1.25f;
+                float step = (r3 != null && r3[0] > r2[0]) ? (r3[0] - r2[0]) : (r2[2] * 1.25f);
                 int[] ids = iceMode ? new int[]{2, 3} : new int[]{2};
                 boolean[] on = {pbrake, milOn};
                 int[] col = lightTheme
@@ -4472,7 +4471,7 @@ public class TurzxMonitorMain {
                         : new int[]{TT_PBRAKE, TT_MIL};
                 int offCol = lightTheme ? 0xFFB6BECC : TT_OFF;
                 for (int i = 0; i < ids.length; i++) {
-                    drawTelltaleIcon(c, ids[i], x0 + i * step, r0[1], r2[2], on[i] ? col[i] : offCol);
+                    drawTelltaleIcon(c, ids[i], x0 + i * step, r2[1], r2[2], on[i] ? col[i] : offCol);
                 }
             }
 
@@ -19495,9 +19494,9 @@ public class TurzxMonitorMain {
             for (String lay : new String[]{"tesla_layout_92.txt", "tesla_layout_123.txt"}) {
                 byte[] lb = TurzxFrameRenderer.readJarAssetBytesPublic(lay);
                 TurzxFrameRenderer.TeslaHud.Layout tl = TurzxFrameRenderer.TeslaHud.parseLayout(new String(lb, UTF8));
-                float[] t0 = tl.rect("ttHead"), t1 = tl.rect("ttHigh"), t2 = tl.rect("ttPbrake");
-                assertTrue(t0 != null && t1 != null && t2 != null && t1[0] > t0[0] && t2[0] > t1[0]
-                        && tl.sizes.get("ttGap") != null, "telltales: rects + gap in " + lay);
+                float[] t2 = tl.rect("ttPbrake");
+                assertTrue(t2 != null && t2[2] > 10f
+                        && tl.sizes.get("ttGap") != null, "telltales: rect + gap in " + lay);
                 float xNarrow = TurzxFrameRenderer.TeslaHud.telltaleX(tl, 30f), xWide = TurzxFrameRenderer.TeslaHud.telltaleX(tl, 90f);
                 assertTrue(Math.abs((xWide - xNarrow) - 60f) < 0.01f, "telltales follow the speed width");
             }
@@ -19573,7 +19572,7 @@ public class TurzxMonitorMain {
                     assertTrue(ilay.fields.containsKey("runTime") && ilay.fields.containsKey("idleTime")
                             && ilay.fields.containsKey("odoKm"), "ice: 12.3 Row 2 fields");
                 }
-                String[] needIceR = {"viz", "fuelPill", "rpm", "art", "ttHead", "ttHigh", "ttPbrake", "ttMil"};
+                String[] needIceR = {"viz", "fuelPill", "rpm", "art", "ttPbrake", "ttMil"};
                 for (int k = 0; k < needIceR.length; k++) {
                     assertTrue(ilay.rect(needIceR[k]) != null, "ice: " + iceLayouts[i] + " rect " + needIceR[k]);
                 }
