@@ -3389,20 +3389,19 @@ public final class HudRenderer {
     }
 
     private void drawTelltales(Canvas c, String speedText, boolean pbrake, boolean iceMode, boolean milOn) {
-        float[] r0 = curL.rect("ttHead"), r1 = curL.rect("ttHigh"), r2 = curL.rect("ttPbrake");
+        float[] r2 = curL.rect("ttPbrake"), r3 = curL.rect("ttMil");
         Field f = curL.fields.get("speed");
-        if (r0 == null || r1 == null || r2 == null || f == null) return;
+        if (r2 == null || f == null) return;
         Float gap = curL.sizes.get("ttGap");
         float w = measure(fit(speedText, f.size, f.bold, f.maxW), f.size, f.bold);
         float x0 = f.x + w + (gap != null ? gap : 12f);
-        float step = r1[0] - r0[0];
-        if (step <= 0f) step = r2[2] * 1.25f;
+        float step = (r3 != null && r3[0] > r2[0]) ? (r3[0] - r2[0]) : (r2[2] * 1.25f);
         int[] ids = iceMode ? new int[]{2, 3} : new int[]{2};
         boolean[] on = {pbrake, milOn};
         int[] col = lightTheme ? new int[]{0xFFDC2626, 0xFFD97706} : new int[]{TT_PBRAKE, TT_MIL};
         int offCol = lightTheme ? 0xFFB6BECC : TT_OFF;
         for (int i = 0; i < ids.length; i++) {
-            float x = x0 + i * step, y = r0[1], sz = r2[2], u = sz / 32f;
+            float x = x0 + i * step, y = r2[1], sz = r2[2], u = sz / 32f;
             pIcon.setColor(on[i] ? col[i] : offCol);
             pIcon.setStrokeWidth(2.3f * u);
             path.reset();
