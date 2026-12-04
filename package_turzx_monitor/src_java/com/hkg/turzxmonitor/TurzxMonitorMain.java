@@ -329,6 +329,11 @@ public class TurzxMonitorMain {
         public String carrotTbtAtcType = "";  // raw atcType string (e.g. "turn", "fork", "uturn", "roundabout")
         public String carrotTbtRoad = "";
         public String carrotIp = "";
+        public static final int EHORIZON_STRIDE = 4; // [distM, angleDeg, lanes, complexFlag]
+        public float[] ehStubs = null;
+        public long ehMs = 0L;
+        public int ehTbtSideMask = 0;
+        public long ehTbtSideMaskMs = 0L;
 
         /** Cruise speed target is shown only when cruise is actively engaged in Drive/unspecified gear. */
         public boolean isCruiseEngaged() {
@@ -6945,8 +6950,292 @@ public class TurzxMonitorMain {
         }
     }
 
+    public static final class EHorizonTracker {
+        private static final int BLK_NONE = 0;
+        private static final int BLK_POS = 1;
+        private static final int BLK_STUB = 2;
+        private static final int BLK_TBT_4E = 3;
+
+        private static final class StubEntry {
+            int pathIdx;
+            int rawStubOffset;
+            float distM;
+            float angleDeg;
+            int lanes;
+            boolean complex;
+            long rxMs;
+            long updatedMs;
+        }
+
+        private int curBlock = BLK_NONE;
+        private int posPathIdx = 0;
+        private int posOffset = 0;
+        private boolean posHasOffset = false;
+
+        private int stubPathIdx = 0;
+        private int stubOffset = 0;
+        private boolean stubHasOffset = false;
+        private int stubTurnAngleRaw = -1;
+        private int stubDirLane = 1;
+        private int stubComplexInter = 3;
+
+        private int tbtDisplayType = -1;
+        private int tbtSideStreetRaw = -1;
+
+        private int lastPosPathIdx = -1;
+        private int lastPosOffset = -1;
+        private long lastPosMs = 0L;
+        private int tbtSideMask = 0;
+        private long tbtSideMaskMs = 0L;
+        private final ArrayList<StubEntry> stubs = new ArrayList<StubEntry>(8);
+
+        private static int parseDecValue(String s, int eqIdx, int fallback) {
+            if (s == null || eqIdx < 0) return fallback;
+            int n = s.length();
+            int i = eqIdx + 1;
+            while (i < n && s.charAt(i) <= ' ') i++;
+            int sign = 1;
+            if (i < n && s.charAt(i) == '-') {
+                sign = -1;
+                i++;
+            }
+            int val = 0;
+            boolean any = false;
+            while (i < n) {
+                char ch = s.charAt(i);
+                if (ch >= '0' && ch <= '9') {
+                    val = val * 10 + (ch - '0');
+                    any = true;
+                    i++;
+                } else {
+                    break;
+                }
+            }
+            return any ? (sign * val) : fallback;
+        }
+
+        private static int parseHexValue(String s, int eqIdx, int fallback) {
+            if (s == null || eqIdx < 0) return fallback;
+            int hexStart = s.indexOf("0x", eqIdx);
+            if (hexStart < 0) hexStart = s.indexOf("0X", eqIdx);
+            if (hexStart < 0) return fallback;
+            int i = hexStart + 2;
+            int n = s.length();
+            int val = 0;
+            boolean any = false;
+            while (i < n) {
+                char ch = s.charAt(i);
+                int d;
+                if (ch >= '0' && ch <= '9') d = ch - '0';
+                else if (ch >= 'a' && ch <= 'f') d = 10 + (ch - 'a');
+                else if (ch >= 'A' && ch <= 'F') d = 10 + (ch - 'A');
+                else break;
+                val = (val << 4) | d;
+                any = true;
+                i++;
+            }
+            return any ? val : fallback;
+        }
+
+        private boolean hasPendingBlockData() {
+            if (curBlock == BLK_POS) return posHasOffset;
+            if (curBlock == BLK_STUB) return stubHasOffset || stubTurnAngleRaw >= 0;
+            if (curBlock == BLK_TBT_4E) return tbtDisplayType >= 0 || tbtSideStreetRaw >= 0;
+            return false;
+        }
+
+        private void resetPendingFields() {
+            posPathIdx = 0;
+            posOffset = 0;
+            posHasOffset = false;
+            stubPathIdx = 0;
+            stubOffset = 0;
+            stubHasOffset = false;
+            stubTurnAngleRaw = -1;
+            stubDirLane = 1;
+            stubComplexInter = 3;
+            tbtDisplayType = -1;
+            tbtSideStreetRaw = -1;
+        }
+
+        private void flushCurrentBlock(long nowMs) {
+            if (curBlock == BLK_POS && posHasOffset) {
+                if (posPathIdx == lastPosPathIdx && lastPosOffset >= 0 && posOffset >= lastPosOffset) {
+                    for (int i = 0; i < stubs.size(); i++) {
+                        StubEntry s = stubs.get(i);
+                        if (s.pathIdx == posPathIdx && s.rawStubOffset >= 0) {
+                            s.distM = (float) (s.rawStubOffset - posOffset);
+                            s.updatedMs = nowMs;
+                        }
+                    }
+                } else if (posPathIdx != lastPosPathIdx || (lastPosOffset >= 0 && posOffset < lastPosOffset - 5)) {
+                    for (int i = 0; i < stubs.size(); i++) {
+                        stubs.get(i).rawStubOffset = -1;
+                    }
+                }
+                lastPosPathIdx = posPathIdx;
+                lastPosOffset = posOffset;
+                lastPosMs = nowMs;
+            } else if (curBlock == BLK_STUB && stubHasOffset && stubTurnAngleRaw >= 0) {
+                int raw = stubTurnAngleRaw & 0xFF;
+                float deg = (raw <= 127) ? (raw * 360f / 256f) : ((raw - 256) * 360f / 256f);
+                if (Math.abs(deg) >= 18f && Math.abs(deg) <= 155f) {
+                    float distM;
+                    if (stubPathIdx == lastPosPathIdx && lastPosOffset >= 0 && stubOffset >= lastPosOffset) {
+                        distM = (float) (stubOffset - lastPosOffset);
+                    } else {
+                        distM = (float) stubOffset;
+                    }
+                    if (distM >= -12f && distM <= 280f) {
+                        int lanes = (stubDirLane >= 1 && stubDirLane <= 6) ? stubDirLane : 1;
+                        boolean complex = (stubComplexInter == 1);
+                        StubEntry match = null;
+                        for (int i = 0; i < stubs.size(); i++) {
+                            StubEntry e = stubs.get(i);
+                            if (Math.abs(distM - e.distM) <= 28f && Math.abs(deg - e.angleDeg) <= 28f) {
+                                match = e;
+                                break;
+                            }
+                        }
+                        if (match == null) {
+                            match = new StubEntry();
+                            stubs.add(match);
+                        }
+                        match.pathIdx = stubPathIdx;
+                        match.rawStubOffset = stubOffset;
+                        match.distM = distM;
+                        match.angleDeg = deg;
+                        match.lanes = lanes;
+                        match.complex = complex;
+                        match.rxMs = nowMs;
+                        match.updatedMs = nowMs;
+                        sortAndTrimStubs();
+                    }
+                }
+            } else if (curBlock == BLK_TBT_4E && (tbtDisplayType >= 0 || tbtSideStreetRaw >= 0)) {
+                if (tbtDisplayType == 0x0 || tbtDisplayType == 0x8) {
+                    tbtSideMask = 0;
+                    tbtSideMaskMs = nowMs;
+                } else if (tbtSideStreetRaw >= 0) {
+                    tbtSideMask = (tbtSideStreetRaw > 0 && tbtSideStreetRaw < 0xFFFF) ? tbtSideStreetRaw : 0;
+                    tbtSideMaskMs = nowMs;
+                }
+            }
+            resetPendingFields();
+            curBlock = BLK_NONE;
+        }
+
+        private void sortAndTrimStubs() {
+            for (int i = 1; i < stubs.size(); i++) {
+                StubEntry key = stubs.get(i);
+                int j = i - 1;
+                while (j >= 0 && stubs.get(j).distM > key.distM) {
+                    stubs.set(j + 1, stubs.get(j));
+                    j--;
+                }
+                stubs.set(j + 1, key);
+            }
+            while (stubs.size() > 8) {
+                stubs.remove(stubs.size() - 1);
+            }
+        }
+
+        public void feedLogLine(String line, long nowMs) {
+            if (line == null) return;
+            int targetBlk = BLK_NONE;
+            if (line.contains("[POSInfo]")) targetBlk = BLK_POS;
+            else if (line.contains("[STUBInfo]")) targetBlk = BLK_STUB;
+            else if (line.contains("[IL TBT Info - 0x4E]")) targetBlk = BLK_TBT_4E;
+            else return;
+
+            if (curBlock != BLK_NONE && curBlock != targetBlk) {
+                flushCurrentBlock(nowMs);
+            }
+            if (line.contains("====")) {
+                if (curBlock == targetBlk && hasPendingBlockData()) {
+                    flushCurrentBlock(nowMs);
+                } else {
+                    resetPendingFields();
+                    curBlock = targetBlk;
+                }
+                return;
+            }
+            curBlock = targetBlk;
+            int eq = line.indexOf('=');
+            if (eq < 0) return;
+
+            if (targetBlk == BLK_POS) {
+                if (line.contains("PathIndex")) {
+                    posPathIdx = parseDecValue(line, eq, posPathIdx);
+                } else if (line.contains("Offset")) {
+                    posOffset = parseDecValue(line, eq, posOffset);
+                    posHasOffset = true;
+                }
+            } else if (targetBlk == BLK_STUB) {
+                if (line.contains("PathIndex")) {
+                    stubPathIdx = parseDecValue(line, eq, stubPathIdx);
+                } else if (line.contains("Offset")) {
+                    stubOffset = parseDecValue(line, eq, stubOffset);
+                    stubHasOffset = true;
+                } else if (line.contains("turnAngle")) {
+                    stubTurnAngleRaw = parseDecValue(line, eq, stubTurnAngleRaw);
+                } else if (line.contains("dirLane")) {
+                    stubDirLane = parseDecValue(line, eq, stubDirLane);
+                } else if (line.contains("complexInter")) {
+                    stubComplexInter = parseDecValue(line, eq, stubComplexInter);
+                }
+            } else if (targetBlk == BLK_TBT_4E) {
+                if (line.contains("DisplayType")) {
+                    tbtDisplayType = parseHexValue(line, eq, tbtDisplayType);
+                } else if (line.contains("SideStreet") && !line.contains("CombiSideStreet")) {
+                    tbtSideStreetRaw = parseHexValue(line, eq, tbtSideStreetRaw);
+                }
+            }
+        }
+
+        public void exportToSnapshot(long nowMs, float speedKph, TelemetrySnapshot dst) {
+            if (dst == null) return;
+            float vMps = Math.max(0f, speedKph) / 3.6f;
+            long newestRx = 0L;
+            for (int i = stubs.size() - 1; i >= 0; i--) {
+                StubEntry s = stubs.get(i);
+                if (nowMs > s.updatedMs) {
+                    float dt = Math.max(0f, Math.min(3.0f, (nowMs - s.updatedMs) / 1000.0f));
+                    s.distM -= vMps * dt;
+                    s.updatedMs = nowMs;
+                }
+                if (s.distM < -18f || (nowMs - s.rxMs) > 25000L) {
+                    stubs.remove(i);
+                } else if (s.rxMs > newestRx) {
+                    newestRx = s.rxMs;
+                }
+            }
+            sortAndTrimStubs();
+            int n = Math.min(8, stubs.size());
+            if (n > 0) {
+                float[] arr = new float[n * TelemetrySnapshot.EHORIZON_STRIDE];
+                for (int i = 0; i < n; i++) {
+                    StubEntry s = stubs.get(i);
+                    int b = i * TelemetrySnapshot.EHORIZON_STRIDE;
+                    arr[b] = s.distM;
+                    arr[b + 1] = s.angleDeg;
+                    arr[b + 2] = (float) s.lanes;
+                    arr[b + 3] = s.complex ? 1f : 0f;
+                }
+                dst.ehStubs = arr;
+                dst.ehMs = newestRx;
+            } else {
+                dst.ehStubs = null;
+                dst.ehMs = 0L;
+            }
+            dst.ehTbtSideMask = (tbtSideMaskMs > 0L && (nowMs - tbtSideMaskMs) <= 15000L) ? tbtSideMask : 0;
+            dst.ehTbtSideMaskMs = tbtSideMaskMs;
+        }
+    }
+
     public static final class TelemetryCollector {
         private static final TelemetrySnapshot liveSnapshot = new TelemetrySnapshot();
+        private static final EHorizonTracker eHorizonTracker = new EHorizonTracker();
 
         private static volatile Object hevService = null;
         private static volatile Method getHevStatusMethod = null;
@@ -9428,6 +9717,7 @@ public class TurzxMonitorMain {
                             "SplitScreenViewBTAudio:D",
                             "AdvancedLauncher:I",
                             "MicomPowerService:I",
+                            "Java_Layer:I",
                             "*:S"
                     });
                     br = new BufferedReader(new InputStreamReader(proc.getInputStream(), UTF8), 4096);
@@ -9460,6 +9750,13 @@ public class TurzxMonitorMain {
                                 if (parseMediaLogLine(line, liveSnapshot)) {
                                     lastRawMediaLogInfo = line.trim();
                                 }
+                            }
+                        } else if (line.contains("Java_Layer")
+                                || line.contains("[STUBInfo]")
+                                || line.contains("[POSInfo]")
+                                || line.contains("[IL TBT Info - 0x4E]")) {
+                            synchronized (liveSnapshot) {
+                                eHorizonTracker.feedLogLine(line, System.currentTimeMillis());
                             }
                         } else if (System.currentTimeMillis() - lastNativeBinderHscanRxMs > 2500L) {
                             parseTmHscanLogLine(line, null);
@@ -9801,6 +10098,11 @@ public class TurzxMonitorMain {
         }
 
         private static TelemetrySnapshot copySnapshotLocked() {
+            int ehSpdKph = liveSnapshot.carrotSpeedKph > 0
+                    ? liveSnapshot.carrotSpeedKph
+                    : Math.max(0, liveSnapshot.obdSpeedKph);
+            eHorizonTracker.exportToSnapshot(System.currentTimeMillis(), (float) ehSpdKph, liveSnapshot);
+
             TelemetrySnapshot c = new TelemetrySnapshot();
             c.displaySocPct = liveSnapshot.displaySocPct;
             c.bmsSocPct = liveSnapshot.bmsSocPct;
@@ -9899,6 +10201,10 @@ public class TurzxMonitorMain {
             c.carrotTbtAtcType = liveSnapshot.carrotTbtAtcType;
             c.carrotTbtRoad = liveSnapshot.carrotTbtRoad;
             c.carrotIp = liveSnapshot.carrotIp;
+            c.ehStubs = (liveSnapshot.ehStubs != null) ? (float[]) liveSnapshot.ehStubs.clone() : null;
+            c.ehMs = liveSnapshot.ehMs;
+            c.ehTbtSideMask = liveSnapshot.ehTbtSideMask;
+            c.ehTbtSideMaskMs = liveSnapshot.ehTbtSideMaskMs;
             c.leadDistM = liveSnapshot.leadDistM;
             c.leadYRightM = liveSnapshot.leadYRightM;
             c.leadAccelMps2 = liveSnapshot.leadAccelMps2;
@@ -15910,6 +16216,24 @@ public class TurzxMonitorMain {
         sb.append("]");
         sb.append(",\"ip\":\"").append(ev.carrotIp != null ? ev.carrotIp : "").append("\"");
         sb.append("}");
+        boolean ehFresh = ev.ehStubs != null && ev.ehStubs.length >= TelemetrySnapshot.EHORIZON_STRIDE
+                && ev.ehMs > 0L && (nowMs - ev.ehMs) < 25000L;
+        int ehMask = (ev.ehTbtSideMask > 0 && ev.ehTbtSideMask < 0xFFFF
+                && ev.ehTbtSideMaskMs > 0L && (nowMs - ev.ehTbtSideMaskMs) < 15000L)
+                ? ev.ehTbtSideMask : 0;
+        sb.append(",\"ehorizon\":{\"fresh\":").append(ehFresh);
+        sb.append(",\"tbtSideMask\":").append(ehMask);
+        sb.append(",\"stubs\":[");
+        if (ehFresh) {
+            int ehN = Math.min(8, ev.ehStubs.length / TelemetrySnapshot.EHORIZON_STRIDE);
+            for (int i = 0; i < ehN; i++) {
+                int base = i * TelemetrySnapshot.EHORIZON_STRIDE;
+                if (i > 0) sb.append(",");
+                sb.append(String.format(Locale.US, "{\"distM\":%.1f,\"angleDeg\":%.1f,\"lanes\":%d,\"complex\":%b}",
+                        ev.ehStubs[base], ev.ehStubs[base + 1], Math.round(ev.ehStubs[base + 2]), ev.ehStubs[base + 3] > 0.5f));
+            }
+        }
+        sb.append("]}");
         sb.append(",\"media\":{");
         sb.append("\"source\":\"").append(escapeJson(ev.mediaSource)).append("\"");
         sb.append(",\"title\":\"").append(escapeJson(ev.mediaTitle)).append("\"");
@@ -19913,6 +20237,94 @@ public class TurzxMonitorMain {
             tt.update(0.05f, ttMs, 80, "D", true, 30f, 0f, raw, ttMs, true, TRAFFIC_WIDE);
         }
         assertTrue(tt.getVisibleTracks(tOut) == 3, "traffic tracker: WIDE shows 1st/2nd lane + far");
+
+        // e-Horizon Java_Layer log parser & JSON tests
+        EHorizonTracker eh = new EHorizonTracker();
+        TelemetrySnapshot ehSnap = new TelemetrySnapshot();
+        long ehT0 = System.currentTimeMillis();
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [POSInfo] ====================================================================", ehT0);
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [POSInfo] PathIndex = 0", ehT0);
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [POSInfo] Offset = 10", ehT0);
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [POSInfo] ====================================================================", ehT0);
+
+        // Straight-road noise stubs (turnAngle = 0 and 253) must be filtered out
+        int[] noiseAngles = new int[]{0, 253};
+        for (int na : noiseAngles) {
+            eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [STUBInfo] ====================================================================", ehT0);
+            eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [STUBInfo] PathIndex = 0", ehT0);
+            eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [STUBInfo] Offset = 50", ehT0);
+            eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [STUBInfo] turnAngle = " + na, ehT0);
+            eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [STUBInfo] dirLane = 1", ehT0);
+            eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [STUBInfo] complexInter = 3", ehT0);
+            eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [STUBInfo] ====================================================================", ehT0);
+        }
+        eh.exportToSnapshot(ehT0, 36f, ehSnap);
+        assertTrue(ehSnap.ehStubs == null, "ehorizon: straight-road noise stubs filtered out");
+
+        // Valid right branch (62 -> ~+87.2 deg, complexInter=3 must NOT flag complex),
+        // left branch (190 -> ~-92.8 deg, complexInter=1 -> true), right fork (24 -> ~+33.75 deg)
+        int[][] validStubs = new int[][]{
+                {90, 62, 2, 3},
+                {150, 190, 3, 1},
+                {60, 24, 1, 0}
+        };
+        for (int[] st : validStubs) {
+            eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [STUBInfo] ====================================================================", ehT0);
+            eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [STUBInfo] PathIndex = 0", ehT0);
+            eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [STUBInfo] Offset = " + st[0], ehT0);
+            eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [STUBInfo] turnAngle = " + st[1], ehT0);
+            eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [STUBInfo] dirLane = " + st[2], ehT0);
+            eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [STUBInfo] complexInter = " + st[3], ehT0);
+            eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [STUBInfo] ====================================================================", ehT0);
+        }
+        eh.exportToSnapshot(ehT0, 36f, ehSnap);
+        assertTrue(ehSnap.ehStubs != null && ehSnap.ehStubs.length == 12, "ehorizon: 3 valid branches captured");
+        // Sorted ascending by distM: 50m (+33.75), 80m (+87.2, complex=false), 140m (-92.8, complex=true)
+        assertTrue(Math.abs(ehSnap.ehStubs[0] - 50f) < 0.2f && Math.abs(ehSnap.ehStubs[1] - 33.75f) < 0.2f,
+                "ehorizon: fork stub sorted first at 50m");
+        assertTrue(Math.abs(ehSnap.ehStubs[4] - 80f) < 0.2f && Math.abs(ehSnap.ehStubs[5] - 87.1875f) < 0.2f
+                && Math.round(ehSnap.ehStubs[6]) == 2 && ehSnap.ehStubs[7] < 0.5f,
+                "ehorizon: right branch at 80m with complexInter=3 not treated as complex");
+        assertTrue(Math.abs(ehSnap.ehStubs[8] - 140f) < 0.2f && Math.abs(ehSnap.ehStubs[9] - (-92.8125f)) < 0.2f
+                && Math.round(ehSnap.ehStubs[10]) == 3 && ehSnap.ehStubs[11] > 0.5f,
+                "ehorizon: left branch at 140m with complexInter=1 treated as complex");
+
+        // Dead-reckoning at 36 km/h (10 m/s) over 2.0s -> 30m, 60m, 120m
+        eh.exportToSnapshot(ehT0 + 2000L, 36f, ehSnap);
+        assertTrue(Math.abs(ehSnap.ehStubs[0] - 30f) < 0.2f
+                && Math.abs(ehSnap.ehStubs[4] - 60f) < 0.2f
+                && Math.abs(ehSnap.ehStubs[8] - 120f) < 0.2f,
+                "ehorizon: dead-reckoning at 36 kph for 2s shrinks distances by 20m");
+
+        // [IL TBT Info - 0x4E] SideStreet mask + 0xFFFF invalid + DisplayType=0x8 reset
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [IL TBT Info - 0x4E] ====================================================================", ehT0 + 2000L);
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [IL TBT Info - 0x4E] DisplayType = 0x1", ehT0 + 2000L);
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [IL TBT Info - 0x4E] SideStreet = 0x890 (100010010000)", ehT0 + 2000L);
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [IL TBT Info - 0x4E] ====================================================================", ehT0 + 2000L);
+        eh.exportToSnapshot(ehT0 + 2000L, 36f, ehSnap);
+        assertTrue(ehSnap.ehTbtSideMask == 0x890, "ehorizon: SideStreet 0x890 parsed");
+
+        String ehJson = formatTelemetryJson(ehSnap);
+        assertTrue(ehJson.contains("\"ehorizon\":{\"fresh\":true,\"tbtSideMask\":2192,\"stubs\":[{\"distM\":30.0,\"angleDeg\":33.8,\"lanes\":1,\"complex\":false}"),
+                "ehorizon: JSON serialization includes fresh, tbtSideMask=2192, and stubs");
+
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [IL TBT Info - 0x4E] ====================================================================", ehT0 + 2100L);
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [IL TBT Info - 0x4E] DisplayType = 0x1", ehT0 + 2100L);
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [IL TBT Info - 0x4E] SideStreet = 0xffff (1111111111111111)", ehT0 + 2100L);
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [IL TBT Info - 0x4E] ====================================================================", ehT0 + 2100L);
+        eh.exportToSnapshot(ehT0 + 2100L, 36f, ehSnap);
+        assertTrue(ehSnap.ehTbtSideMask == 0, "ehorizon: SideStreet 0xFFFF ignored as 0");
+
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [IL TBT Info - 0x4E] ====================================================================", ehT0 + 2200L);
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [IL TBT Info - 0x4E] DisplayType = 0x1", ehT0 + 2200L);
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [IL TBT Info - 0x4E] SideStreet = 0x890 (100010010000)", ehT0 + 2200L);
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [IL TBT Info - 0x4E] ====================================================================", ehT0 + 2200L);
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [IL TBT Info - 0x4E] ====================================================================", ehT0 + 2300L);
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [IL TBT Info - 0x4E] DisplayType = 0x8", ehT0 + 2300L);
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [IL TBT Info - 0x4E] SideStreet = 0x890 (100010010000)", ehT0 + 2300L);
+        eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [IL TBT Info - 0x4E] ====================================================================", ehT0 + 2300L);
+        eh.exportToSnapshot(ehT0 + 2300L, 36f, ehSnap);
+        assertTrue(ehSnap.ehTbtSideMask == 0, "ehorizon: DisplayType=0x8 resets SideStreet mask to 0");
 
         System.out.println("[TurzxMonitor] All TURZX DES-CBC USB + Chromium 1:1 HUD Assets + 4-Domain Telemetry + CVS1 + DATC + Media + GitHub OTA + DebugManager self-tests passed.");
     }
