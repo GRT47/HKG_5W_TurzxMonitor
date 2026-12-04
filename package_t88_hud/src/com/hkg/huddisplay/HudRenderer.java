@@ -150,6 +150,9 @@ public final class HudRenderer {
     private final TrafficTracker trafficTracker = new TrafficTracker(3.5f);
     private final TrafficTracker.Track[] visTracks = new TrafficTracker.Track[16];
     private int trafficMode = HudState.TRAFFIC_CLEAN;
+    private final IntersectionTracker intersectionTracker = new IntersectionTracker();
+    private final IntersectionTracker.VirtualIntersection[] visIntersections = new IntersectionTracker.VirtualIntersection[IntersectionTracker.MAX_VISIBLE];
+    private int visIntersectionCount = 0;
     private float[] navPitches = null;
 
     // Smoothed Comma modelV2 road geometry state (0 = fixed fallback, 1 = live modelV2)
@@ -563,6 +566,8 @@ public final class HudRenderer {
         if (standbyOnScreenOff && s.screenOff) {
             lastStandby = true;
             smoothCamCurve = 0f;
+            intersectionTracker.reset();
+            visIntersectionCount = 0;
             if (out3dState != null) out3dState.visible = false;
             return false;
         }
@@ -628,6 +633,8 @@ public final class HudRenderer {
         long wallNowMs = System.currentTimeMillis();
         if (parkedNow) {
             trafficTracker.reset();
+            intersectionTracker.reset();
+            visIntersectionCount = 0;
             prevHasLead = false;
             leadAlpha = 0f;
             leadCoastSec = 0f;
@@ -716,6 +723,24 @@ public final class HudRenderer {
                     modelSmoothInit = false;
                 }
             }
+            int maxPdwSim = Math.max(Math.max(s.pdwFl, Math.max(s.pdwFc, s.pdwFr)),
+                    Math.max(s.pdwRl, Math.max(s.pdwRc, s.pdwRr)));
+            boolean pdwHideNow = pdwCamBlend > 0.15f || s.pdwActive || "R".equals(gearNow)
+                    || maxPdwSim > 0 || s.rccaLeft || s.rccaRight;
+            intersectionTracker.update(
+                    dt,
+                    wallNowMs,
+                    Math.max(0, Math.round(smoothSpeed)),
+                    gearNow,
+                    false,
+                    pdwHideNow,
+                    s.tbtDistM,
+                    s.resolveTbtTurnKind(),
+                    s.tbtSideMask,
+                    s.ehStubs,
+                    s.ehMs
+            );
+            visIntersectionCount = intersectionTracker.getVisible(visIntersections);
         }
         if (!parkAnimInit) {
             parkAnimInit = true;
@@ -1963,31 +1988,75 @@ public final class HudRenderer {
         }
     }
 
+    private void addDynamicSegmentQuad(Path dst, float[] m, float vx, float vy, float vw, float vh,
+                                       float curve, float[] stationY, float s0, float s1, float halfW, float yElev) {
+        if (s1 <= s0 + 0.02f) return;
+        float y0 = ModelRoadGeometry.evalY(stationY, s0, curve);
+        float y1 = ModelRoadGeometry.evalY(stationY, s1, curve);
+        float ds = s1 - s0, dy = y1 - y0;
+        float segLen = Math.max(0.01f, (float) Math.hypot(ds, dy));
+        float nx = (ds / segLen) * halfW, nz = (dy / segLen) * halfW;
+        clipAddQuad(dst, m, vx, vy, vw, vh,
+                y0 - nx, yElev, -s0 - nz,
+                y0 + nx, yElev, -s0 + nz,
+                y1 + nx, yElev, -s1 + nz,
+                y1 - nx, yElev, -s1 - nz);
+    }
+
+    private boolean findIntersectingGap(float s0, float s1, int gapSideFilter, float[] outBounds) {
+        for (int ii = 0; ii < visIntersectionCount; ii++) {
+            IntersectionTracker.VirtualIntersection vi = visIntersections[ii];
+            if (vi == null || vi.alpha <= 0.25f) continue;
+            boolean ap;
+            if (gapSideFilter == 0) {
+                ap = vi.hasStopLine || vi.type == IntersectionTracker.TYPE_ROUNDABOUT;
+            } else if (gapSideFilter < 0) {
+                ap = vi.hasLeft;
+            } else {
+                ap = vi.hasRight;
+            }
+            if (!ap) continue;
+            float margin;
+            if (vi.type == IntersectionTracker.TYPE_ROUNDABOUT) {
+                margin = vi.halfLenM;
+            } else if (gapSideFilter != 0) {
+                float armAng = (gapSideFilter < 0) ? vi.leftAngleDeg : vi.rightAngleDeg;
+                float sinA = Math.max(0.55f, Math.abs((float) Math.sin(Math.toRadians(armAng))));
+                margin = vi.halfLenM / sinA + 0.35f;
+            } else {
+                margin = vi.halfLenM + 0.6f;
+            }
+            float g0 = vi.distM - margin, g1 = vi.distM + margin;
+            if (s1 > g0 && s0 < g1) {
+                outBounds[0] = g0;
+                outBounds[1] = g1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private final float[] interGapTmp = new float[2];
+
     private void drawDynamicLine3d(Canvas c, float[] m, float vx, float vy, float vw, float vh,
                                    float curve, float[] stationY, float halfW, boolean dashed,
-                                   float yElev, int baseRgb, int baseAlpha, float[] bandFade, float[][] bands) {
+                                   float yElev, int baseRgb, int baseAlpha, float[] bandFade, float[][] bands,
+                                   int gapSideFilter) {
         if (baseAlpha <= 1) return;
         for (int b = 0; b < bands.length; b++) {
             int col = (Math.max(0, Math.min(255, Math.round(baseAlpha * bandFade[b]))) << 24) | (baseRgb & 0xFFFFFF);
             if (((col >>> 24) & 0xFF) <= 1) continue;
             path.reset();
-            boolean any = false;
             if (!dashed) {
                 for (int i = 0; i < ROAD_3D_S.length - 1; i++) {
                     float s0 = Math.max(bands[b][0], ROAD_3D_S[i]);
                     float s1 = Math.min(bands[b][1], ROAD_3D_S[i + 1]);
                     if (s1 <= s0 + 0.01f) continue;
-                    float y0 = ModelRoadGeometry.evalY(stationY, s0, curve);
-                    float y1 = ModelRoadGeometry.evalY(stationY, s1, curve);
-                    float ds = s1 - s0, dy = y1 - y0;
-                    float segLen = Math.max(0.01f, (float) Math.hypot(ds, dy));
-                    float nx = (ds / segLen) * halfW, nz = (dy / segLen) * halfW;
-                    if (clipAddQuad(path, m, vx, vy, vw, vh,
-                            y0 - nx, yElev, -s0 - nz,
-                            y0 + nx, yElev, -s0 + nz,
-                            y1 + nx, yElev, -s1 + nz,
-                            y1 - nx, yElev, -s1 - nz)) {
-                        any = true;
+                    if (findIntersectingGap(s0, s1, gapSideFilter, interGapTmp)) {
+                        addDynamicSegmentQuad(path, m, vx, vy, vw, vh, curve, stationY, s0, Math.min(s1, interGapTmp[0]), halfW, yElev);
+                        addDynamicSegmentQuad(path, m, vx, vy, vw, vh, curve, stationY, Math.max(s0, interGapTmp[1]), s1, halfW, yElev);
+                    } else {
+                        addDynamicSegmentQuad(path, m, vx, vy, vw, vh, curve, stationY, s0, s1, halfW, yElev);
                     }
                 }
             } else {
@@ -1998,24 +2067,324 @@ public final class HudRenderer {
                     float s0 = Math.max(bands[b][0], ds0);
                     float s1 = Math.min(bands[b][1], ds0 + dashLen);
                     if (s1 <= s0 + 0.05f) continue;
-                    float y0 = ModelRoadGeometry.evalY(stationY, s0, curve);
-                    float y1 = ModelRoadGeometry.evalY(stationY, s1, curve);
-                    float ds = s1 - s0, dy = y1 - y0;
-                    float segLen = Math.max(0.01f, (float) Math.hypot(ds, dy));
-                    float nx = (ds / segLen) * halfW, nz = (dy / segLen) * halfW;
-                    if (clipAddQuad(path, m, vx, vy, vw, vh,
-                            y0 - nx, yElev, -s0 - nz,
-                            y0 + nx, yElev, -s0 + nz,
-                            y1 + nx, yElev, -s1 + nz,
-                            y1 - nx, yElev, -s1 - nz)) {
-                        any = true;
+                    if (findIntersectingGap(s0, s1, gapSideFilter, interGapTmp)) {
+                        addDynamicSegmentQuad(path, m, vx, vy, vw, vh, curve, stationY, s0, Math.min(s1, interGapTmp[0]), halfW, yElev);
+                        addDynamicSegmentQuad(path, m, vx, vy, vw, vh, curve, stationY, Math.max(s0, interGapTmp[1]), s1, halfW, yElev);
+                    } else {
+                        addDynamicSegmentQuad(path, m, vx, vy, vw, vh, curve, stationY, s0, s1, halfW, yElev);
                     }
                 }
             }
-            if (any) {
+            if (!path.isEmpty()) {
                 pFill.setShader(null);
                 pFill.setColor(col);
                 c.drawPath(path, pFill);
+            }
+        }
+    }
+
+    private void drawVirtualIntersectionArm(Canvas c, float[] m, float vx, float vy, float vw, float vh,
+                                            float ox, float oz, float fx, float fz, float rx, float rz,
+                                            float angleDeg, float halfLenM, float visA, boolean useEdgeColor) {
+        double rad = Math.toRadians(angleDeg);
+        float cA = (float) Math.cos(rad), sA = (float) Math.sin(rad);
+        float dx = cA * fx + sA * rx;
+        float dz = cA * fz + sA * rz;
+        float px = -dz, pz = dx; // perpendicular in XZ plane
+
+        int baseAsphaltRgb = lightTheme ? 0x334155 : 0xFFFFFF;
+        int baseAsphaltAlpha = lightTheme ? 30 : 22;
+        int curbRgb = useEdgeColor ? (lightTheme ? 0xDC2626 : 0xEE4B4B) : (lightTheme ? 0x64748B : 0xB8BCC6);
+        int curbBaseAlpha = useEdgeColor ? (lightTheme ? 200 : 215) : (lightTheme ? 140 : 145);
+        int centerRgb = lightTheme ? 0x475569 : 0xE6E8EC;
+
+        // Perspective compensation: horizontal edges (running across X, dz~0) foreshorten ~4x more in Z than X
+        float absPerpZ = Math.abs(pz);
+        float curbW = 0.11f + 0.30f * absPerpZ;
+        float cw = 0.08f + 0.22f * absPerpZ;
+
+        float[] armT0 = {0f, 8f, 16f};
+        float[] armT1 = {8f, 16f, 28f};
+        float[] armFade = {1.0f, 0.55f, 0.18f};
+        float curbLat = halfLenM - curbW * 0.5f;
+        float invSin = (Math.abs(sA) > 0.35f) ? (-cA / sA) : 0f;
+
+        for (int b = 0; b < 3; b++) {
+            float u0 = armT0[b], u1 = armT1[b], f = armFade[b];
+            int aAsph = Math.max(0, Math.min(255, Math.round(baseAsphaltAlpha * visA * f)));
+            if (aAsph > 1) {
+                path.reset();
+                float tL0 = -halfLenM * invSin + u0, tL1 = -halfLenM * invSin + u1;
+                float tR0 =  halfLenM * invSin + u0, tR1 =  halfLenM * invSin + u1;
+                if (clipAddQuad(path, m, vx, vy, vw, vh,
+                        ox + dx * tL0 - px * halfLenM, 0.002f, oz + dz * tL0 - pz * halfLenM,
+                        ox + dx * tR0 + px * halfLenM, 0.002f, oz + dz * tR0 + pz * halfLenM,
+                        ox + dx * tR1 + px * halfLenM, 0.002f, oz + dz * tR1 + pz * halfLenM,
+                        ox + dx * tL1 - px * halfLenM, 0.002f, oz + dz * tL1 - pz * halfLenM)) {
+                    pFill.setShader(null);
+                    pFill.setColor((aAsph << 24) | baseAsphaltRgb);
+                    c.drawPath(path, pFill);
+                }
+            }
+
+            int aCurb = Math.max(0, Math.min(255, Math.round(curbBaseAlpha * visA * f)));
+            if (aCurb > 1) {
+                path.reset();
+                boolean anyCurb = false;
+                for (int side = -1; side <= 1; side += 2) {
+                    float tOff = (side * curbLat) * invSin;
+                    float ct0 = tOff + u0, ct1 = tOff + u1;
+                    float offA = side * curbLat - curbW, offB = side * curbLat + curbW;
+                    if (clipAddQuad(path, m, vx, vy, vw, vh,
+                            ox + dx * ct0 + px * offA, 0.006f, oz + dz * ct0 + pz * offA,
+                            ox + dx * ct0 + px * offB, 0.006f, oz + dz * ct0 + pz * offB,
+                            ox + dx * ct1 + px * offB, 0.006f, oz + dz * ct1 + pz * offB,
+                            ox + dx * ct1 + px * offA, 0.006f, oz + dz * ct1 + pz * offA)) {
+                        anyCurb = true;
+                    }
+                }
+                if (anyCurb) {
+                    pFill.setShader(null);
+                    pFill.setColor((aCurb << 24) | curbRgb);
+                    c.drawPath(path, pFill);
+                }
+            }
+        }
+
+        // Dashed centerline along side arm
+        for (float dt0 = 2.5f; dt0 < 22f; dt0 += 6.0f) {
+            float dt1 = Math.min(22f, dt0 + 3.0f);
+            float f = 1f - smoothRange01(6f, 24f, dt0);
+            int aLine = Math.max(0, Math.min(255, Math.round(145f * visA * f)));
+            if (aLine <= 1) continue;
+            path.reset();
+            if (clipAddQuad(path, m, vx, vy, vw, vh,
+                    ox + dx * dt0 - px * cw, 0.005f, oz + dz * dt0 - pz * cw,
+                    ox + dx * dt0 + px * cw, 0.005f, oz + dz * dt0 + pz * cw,
+                    ox + dx * dt1 + px * cw, 0.005f, oz + dz * dt1 + pz * cw,
+                    ox + dx * dt1 - px * cw, 0.005f, oz + dz * dt1 - pz * cw)) {
+                pFill.setShader(null);
+                pFill.setColor((aLine << 24) | centerRgb);
+                c.drawPath(path, pFill);
+            }
+        }
+    }
+
+    private void drawVirtualIntersections3d(Canvas c, float[] m, float vx, float vy, float vw, float vh, float curve) {
+        if (visIntersectionCount <= 0) return;
+        for (int ii = 0; ii < visIntersectionCount; ii++) {
+            IntersectionTracker.VirtualIntersection vi = visIntersections[ii];
+            if (vi == null || vi.alpha <= 0.01f) continue;
+            float s = vi.distM;
+            float distFade = 1f - smoothRange01(65f, 108f, s);
+            float visA = vi.alpha * distFade;
+            if (visA <= 0.01f) continue;
+
+            float cx = dynPathCenterX(s, curve);
+            float yaw = dynPathYawRad(s, curve);
+            float fx = (float) Math.sin(yaw), fz = -(float) Math.cos(yaw);
+            float rx = (float) Math.cos(yaw), rz = (float) Math.sin(yaw);
+            float roadL = modelSmoothInit ? dynAsphaltBoundY(s, curve, false) : (0.5f * curve * s * s - 8.8f);
+            float roadR = modelSmoothInit ? dynAsphaltBoundY(s, curve, true) : (0.5f * curve * s * s + 8.8f);
+
+            if (vi.type == IntersectionTracker.TYPE_ROUNDABOUT) {
+                float rIn = 4.5f, rOut = 11.4f;
+                int asphRgb = lightTheme ? 0x334155 : 0xFFFFFF;
+                int asphA = Math.max(0, Math.min(255, Math.round((lightTheme ? 30f : 22f) * visA)));
+                int ringRgb = modelSmoothInit ? (lightTheme ? 0xDC2626 : 0xEE4B4B) : (lightTheme ? 0x64748B : 0xF5F5F7);
+                int ringA = Math.max(0, Math.min(255, Math.round((lightTheme ? 195f : 215f) * visA)));
+                int islandRgb = lightTheme ? 0xCBD5E1 : 0x1F2530;
+                int islandA = Math.max(0, Math.min(255, Math.round(230f * visA)));
+                int segs = 16;
+
+                if (asphA > 1) {
+                    path.reset();
+                    boolean anyRing = false;
+                    for (int k = 0; k < segs; k++) {
+                        double a0 = 2.0 * Math.PI * k / segs;
+                        double a1 = 2.0 * Math.PI * (k + 1) / segs;
+                        float c0 = (float) Math.cos(a0), s0 = (float) Math.sin(a0);
+                        float c1 = (float) Math.cos(a1), s1 = (float) Math.sin(a1);
+                        if (clipAddQuad(path, m, vx, vy, vw, vh,
+                                cx + rIn * c0, 0.002f, -s + rIn * s0,
+                                cx + rOut * c0, 0.002f, -s + rOut * s0,
+                                cx + rOut * c1, 0.002f, -s + rOut * s1,
+                                cx + rIn * c1, 0.002f, -s + rIn * s1)) {
+                            anyRing = true;
+                        }
+                    }
+                    if (anyRing) {
+                        pFill.setShader(null);
+                        pFill.setColor((asphA << 24) | asphRgb);
+                        c.drawPath(path, pFill);
+                    }
+                }
+                if (islandA > 1) {
+                    path.reset();
+                    boolean anyIsl = false;
+                    for (int k = 0; k < segs; k += 2) {
+                        double a0 = 2.0 * Math.PI * k / segs;
+                        double a1 = 2.0 * Math.PI * (k + 1) / segs;
+                        double a2 = 2.0 * Math.PI * (k + 2) / segs;
+                        if (clipAddQuad(path, m, vx, vy, vw, vh,
+                                cx, 0.004f, -s,
+                                cx + 4.3f * (float) Math.cos(a0), 0.004f, -s + 4.3f * (float) Math.sin(a0),
+                                cx + 4.3f * (float) Math.cos(a1), 0.004f, -s + 4.3f * (float) Math.sin(a1),
+                                cx + 4.3f * (float) Math.cos(a2), 0.004f, -s + 4.3f * (float) Math.sin(a2))) {
+                            anyIsl = true;
+                        }
+                    }
+                    if (anyIsl) {
+                        pFill.setShader(null);
+                        pFill.setColor((islandA << 24) | islandRgb);
+                        c.drawPath(path, pFill);
+                    }
+                }
+                if (ringA > 1) {
+                    path.reset();
+                    boolean anyCurb = false;
+                    for (int k = 0; k < segs; k++) {
+                        double a0 = 2.0 * Math.PI * k / segs;
+                        double a1 = 2.0 * Math.PI * (k + 1) / segs;
+                        float c0 = (float) Math.cos(a0), s0 = (float) Math.sin(a0);
+                        float c1 = (float) Math.cos(a1), s1 = (float) Math.sin(a1);
+                        float drIn = 0.25f + 0.55f * Math.abs(s0);
+                        if (clipAddQuad(path, m, vx, vy, vw, vh,
+                                cx + 4.25f * c0, 0.007f, -s + 4.25f * s0,
+                                cx + (4.25f + drIn) * c0, 0.007f, -s + (4.25f + drIn) * s0,
+                                cx + (4.25f + drIn) * c1, 0.007f, -s + (4.25f + drIn) * s1,
+                                cx + 4.25f * c1, 0.007f, -s + 4.25f * s1)) {
+                            anyCurb = true;
+                        }
+                        // Outer roundabout curb (excluding N/S main road and E/W side arm entrances)
+                        double aMid = 0.5 * (a0 + a1);
+                        if (Math.abs(Math.cos(aMid)) > 0.36 && Math.abs(Math.sin(aMid)) > 0.36) {
+                            if (clipAddQuad(path, m, vx, vy, vw, vh,
+                                    cx + (rOut - drIn) * c0, 0.007f, -s + (rOut - drIn) * s0,
+                                    cx + rOut * c0, 0.007f, -s + rOut * s0,
+                                    cx + rOut * c1, 0.007f, -s + rOut * s1,
+                                    cx + (rOut - drIn) * c1, 0.007f, -s + (rOut - drIn) * s1)) {
+                                anyCurb = true;
+                            }
+                        }
+                    }
+                    if (anyCurb) {
+                        pFill.setShader(null);
+                        pFill.setColor((ringA << 24) | ringRgb);
+                        c.drawPath(path, pFill);
+                    }
+                }
+                drawVirtualIntersectionArm(c, m, vx, vy, vw, vh, cx - 10.6f, -s, fx, fz, rx, rz, -90f, 4.4f, visA, modelSmoothInit);
+                drawVirtualIntersectionArm(c, m, vx, vy, vw, vh, cx + 10.6f, -s, fx, fz, rx, rz, 90f, 4.4f, visA, modelSmoothInit);
+            } else {
+                if (vi.hasLeft) {
+                    drawVirtualIntersectionArm(c, m, vx, vy, vw, vh, roadL + 0.15f, -s, fx, fz, rx, rz,
+                            vi.leftAngleDeg, vi.halfLenM, visA, modelSmoothInit);
+                }
+                if (vi.hasRight) {
+                    drawVirtualIntersectionArm(c, m, vx, vy, vw, vh, roadR - 0.15f, -s, fx, fz, rx, rz,
+                            vi.rightAngleDeg, vi.halfLenM, visA, modelSmoothInit);
+                }
+            }
+        }
+    }
+
+    private void drawVirtualIntersectionMarkings3d(Canvas c, float[] m, float vx, float vy, float vw, float vh, float curve) {
+        if (visIntersectionCount <= 0) return;
+        for (int ii = 0; ii < visIntersectionCount; ii++) {
+            IntersectionTracker.VirtualIntersection vi = visIntersections[ii];
+            if (vi == null || vi.alpha <= 0.01f) continue;
+            float s = vi.distM;
+            float distFade = 1f - smoothRange01(65f, 108f, s);
+            float visA = vi.alpha * distFade;
+            if (visA <= 0.01f) continue;
+
+            if (vi.hasStopLine) {
+                float sStop = s - vi.halfLenM - 1.6f;
+                float cxStop = dynPathCenterX(sStop, curve);
+                float yawStop = dynPathYawRad(sStop, curve);
+                float fxS = (float) Math.sin(yawStop), fzS = -(float) Math.cos(yawStop);
+                float rxS = (float) Math.cos(yawStop), rzS = (float) Math.sin(yawStop);
+                float rL = modelSmoothInit ? dynAsphaltBoundY(sStop, curve, false) : (0.5f * curve * sStop * sStop - 8.8f);
+                float rR = modelSmoothInit ? dynAsphaltBoundY(sStop, curve, true) : (0.5f * curve * sStop * sStop + 8.8f);
+                float lat0 = Math.max(rL + 0.35f, cxStop - 5.2f) - cxStop;
+                float lat1 = Math.min(rR - 0.35f, cxStop + 5.2f) - cxStop;
+
+                if (lat1 > lat0 + 1.2f) {
+                    int stopRgb = lightTheme ? 0x334155 : 0xF5F5F7;
+                    int stopA = Math.max(0, Math.min(255, Math.round(235f * visA)));
+                    if (stopA > 1) {
+                        path.reset();
+                        float hw = 0.45f;
+                        if (clipAddQuad(path, m, vx, vy, vw, vh,
+                                cxStop + rxS * lat0 - fxS * hw, 0.008f, -sStop + rzS * lat0 - fzS * hw,
+                                cxStop + rxS * lat1 - fxS * hw, 0.008f, -sStop + rzS * lat1 - fzS * hw,
+                                cxStop + rxS * lat1 + fxS * hw, 0.008f, -sStop + rzS * lat1 + fzS * hw,
+                                cxStop + rxS * lat0 + fxS * hw, 0.008f, -sStop + rzS * lat0 + fzS * hw)) {
+                            pFill.setShader(null);
+                            pFill.setColor((stopA << 24) | stopRgb);
+                            c.drawPath(path, pFill);
+                        }
+                    }
+
+                    // Crosswalk zebra stripes just past stop line
+                    float sCwMid = s - vi.halfLenM + 0.5f;
+                    float cxCw = dynPathCenterX(sCwMid, curve);
+                    float yawCw = dynPathYawRad(sCwMid, curve);
+                    float fxC = (float) Math.sin(yawCw), fzC = -(float) Math.cos(yawCw);
+                    float rxC = (float) Math.cos(yawCw), rzC = (float) Math.sin(yawCw);
+                    int cwA = Math.max(0, Math.min(255, Math.round((lightTheme ? 125f : 145f) * visA)));
+                    if (cwA > 1) {
+                        path.reset();
+                        boolean anyCw = false;
+                        float cwHalf = 1.15f;
+                        for (float u = lat0 + 0.25f; u + 0.58f <= lat1 - 0.15f; u += 1.25f) {
+                            float u0 = u, u1 = u + 0.58f;
+                            if (clipAddQuad(path, m, vx, vy, vw, vh,
+                                    cxCw + rxC * u0 - fxC * cwHalf, 0.007f, -sCwMid + rzC * u0 - fzC * cwHalf,
+                                    cxCw + rxC * u1 - fxC * cwHalf, 0.007f, -sCwMid + rzC * u1 - fzC * cwHalf,
+                                    cxCw + rxC * u1 + fxC * cwHalf, 0.007f, -sCwMid + rzC * u1 + fzC * cwHalf,
+                                    cxCw + rxC * u0 + fxC * cwHalf, 0.007f, -sCwMid + rzC * u0 + fzC * cwHalf)) {
+                                anyCw = true;
+                            }
+                        }
+                        if (anyCw) {
+                            pFill.setShader(null);
+                            pFill.setColor((cwA << 24) | stopRgb);
+                            c.drawPath(path, pFill);
+                        }
+                    }
+                }
+            }
+
+            if (vi.highlightTurn != 0) {
+                float cx = dynPathCenterX(s, curve);
+                float yaw = dynPathYawRad(s, curve);
+                float fx = (float) Math.sin(yaw), fz = -(float) Math.cos(yaw);
+                float rx = (float) Math.cos(yaw), rz = (float) Math.sin(yaw);
+                float guideAng = (vi.highlightTurn < 0) ? vi.leftAngleDeg : vi.rightAngleDeg;
+                double rad = Math.toRadians(guideAng);
+                float dx = (float) Math.cos(rad) * fx + (float) Math.sin(rad) * rx;
+                float dz = (float) Math.cos(rad) * fz + (float) Math.sin(rad) * rz;
+                float px = -dz, pz = dx;
+                int guideRgb = lightTheme ? 0x2563EB : 0x5B8CFF;
+                float rw = 1.35f + 0.75f * Math.abs(pz);
+                for (float t0 = 0.5f; t0 < 16f; t0 += 4.5f) {
+                    float t1 = Math.min(16f, t0 + 4.5f);
+                    float f = 1f - smoothRange01(0f, 17f, t0);
+                    int aG = Math.max(0, Math.min(255, Math.round(170f * visA * f)));
+                    if (aG <= 1) continue;
+                    path.reset();
+                    if (clipAddQuad(path, m, vx, vy, vw, vh,
+                            cx + dx * t0 - px * rw, 0.007f, -s + dz * t0 - pz * rw,
+                            cx + dx * t0 + px * rw, 0.007f, -s + dz * t0 + pz * rw,
+                            cx + dx * t1 + px * rw, 0.007f, -s + dz * t1 + pz * rw,
+                            cx + dx * t1 - px * rw, 0.007f, -s + dz * t1 - pz * rw)) {
+                        pFill.setShader(null);
+                        pFill.setColor((aG << 24) | guideRgb);
+                        c.drawPath(path, pFill);
+                    }
+                }
             }
         }
     }
@@ -2102,13 +2471,25 @@ public final class HudRenderer {
         float[] bandFade = {1.0f, 0.55f, 0.22f};
         float[][] bands = {{-48f, 44f}, {44f, 76f}, {76f, 112f}};
 
-        // 1+2a. Fixed fallback road when Comma modelV2 is absent or blending out
+        // 1. Main road asphalt (fixed fallback and/or dynamic Comma modelV2)
         if (fixedW > 0.01f) {
             int roadC0 = scaleAlpha(lightTheme ? 0x16334155 : 0x10FFFFFF, fixedW);
             int roadC1 = scaleAlpha(lightTheme ? 0x0B334155 : 0x07FFFFFF, fixedW);
             fillRoadBand(c, m, vx, vy, vw, vh, curve, -48f, 44f, -8.8f, 8.8f, roadC0, 8f);
             fillRoadBand(c, m, vx, vy, vw, vh, curve, 44f, 118f, -8.8f, 8.8f, roadC1, 14f);
+        }
+        if (dynW > 0.01f) {
+            int roadC0 = scaleAlpha(lightTheme ? 0x16334155 : 0x10FFFFFF, dynW);
+            int roadC1 = scaleAlpha(lightTheme ? 0x0B334155 : 0x07FFFFFF, dynW);
+            fillDynamicRoadBand(c, m, vx, vy, vw, vh, curve, -48f, 44f, roadC0, 8f);
+            fillDynamicRoadBand(c, m, vx, vy, vw, vh, curve, 44f, 108f, roadC1, 14f);
+        }
 
+        // 1b. Virtual intersections asphalt, curbs & side-arm centerlines (under main road markings & path carpet)
+        drawVirtualIntersections3d(c, m, vx, vy, vw, vh, curve);
+
+        // 2a. Fixed fallback lane & boundary lines (with intersection gap openings)
+        if (fixedW > 0.01f) {
             int[][] lineRgbA = lightTheme
                     ? new int[][]{{148, 156, 170, 128}, {100, 110, 128, 155}, {68, 78, 96, 220}}
                     : new int[][]{{160, 164, 172, 120}, {230, 232, 236, 150}, {245, 245, 247, 232}};
@@ -2135,6 +2516,11 @@ public final class HudRenderer {
                             float cos0 = (float) Math.cos(curve * s0), sin0 = (float) Math.sin(curve * s0);
                             float cos1 = (float) Math.cos(curve * s1), sin1 = (float) Math.sin(curve * s1);
                             for (int side = -1; side <= 1; side += 2) {
+                                int gapSide = (k == 0) ? side : 0;
+                                if (findIntersectingGap(s0, s1, gapSide, interGapTmp)) {
+                                    float sMid = 0.5f * (s0 + s1);
+                                    if (sMid >= interGapTmp[0] && sMid <= interGapTmp[1]) continue;
+                                }
                                 float lat = side * lats[k], w = widths[k];
                                 if (clipAddQuad(path, m, vx, vy, vw, vh,
                                         cx0 + (lat - w) * cos0, 0.005f, -s0 + (lat - w) * sin0,
@@ -2153,6 +2539,10 @@ public final class HudRenderer {
                             float s0 = Math.max(fixedBands[b][0], ds);
                             float s1 = Math.min(fixedBands[b][1], ds + dashLen);
                             if (s1 <= s0 + 0.05f) continue;
+                            if (findIntersectingGap(s0, s1, 0, interGapTmp)) {
+                                float sMid = 0.5f * (s0 + s1);
+                                if (sMid >= interGapTmp[0] && sMid <= interGapTmp[1]) continue;
+                            }
                             float cx0 = 0.5f * curve * s0 * s0, cx1 = 0.5f * curve * s1 * s1;
                             float cos0 = (float) Math.cos(curve * s0), sin0 = (float) Math.sin(curve * s0);
                             float cos1 = (float) Math.cos(curve * s1), sin1 = (float) Math.sin(curve * s1);
@@ -2177,13 +2567,8 @@ public final class HudRenderer {
             }
         }
 
-        // 1+2b. Live Comma modelV2 asphalt, 4 lane lines (outerLeft/egoLeft/egoRight/outerRight), and 2 roadEdges
+        // 2b. Live Comma modelV2 4 lane lines & 2 roadEdges (with intersection gap openings)
         if (dynW > 0.01f) {
-            int roadC0 = scaleAlpha(lightTheme ? 0x16334155 : 0x10FFFFFF, dynW);
-            int roadC1 = scaleAlpha(lightTheme ? 0x0B334155 : 0x07FFFFFF, dynW);
-            fillDynamicRoadBand(c, m, vx, vy, vw, vh, curve, -48f, 44f, roadC0, 8f);
-            fillDynamicRoadBand(c, m, vx, vy, vw, vh, curve, 44f, 108f, roadC1, 14f);
-
             int egoRgb = lightTheme ? 0x444E60 : 0xF5F5F7;
             int outerRgb = lightTheme ? 0x646E80 : 0xE6E8EC;
             for (int li = 0; li < ModelRoadGeometry.NUM_LANES; li++) {
@@ -2194,18 +2579,19 @@ public final class HudRenderer {
                 int maxA = inner ? (lightTheme ? 220 : 232) : (lightTheme ? 155 : 165);
                 float hw = inner ? 0.078f : 0.062f;
                 drawDynamicLine3d(c, m, vx, vy, vw, vh, curve, smoothLaneY[li], hw, !inner,
-                        inner ? 0.005f : 0.006f, baseRgb, Math.round(maxA * probVis), bandFade, bands);
+                        inner ? 0.005f : 0.006f, baseRgb, Math.round(maxA * probVis), bandFade, bands, 0);
             }
 
             int edgeRgb = lightTheme ? 0xDC2626 : 0xEE4B4B;
             for (int ei = 0; ei < ModelRoadGeometry.NUM_EDGES; ei++) {
                 float eVis = smoothRange01(0.12f, 0.65f, smoothEdgeConf[ei]) * dynW;
                 if (eVis <= 0.02f) continue;
+                int gapSide = (ei == 0) ? -1 : 1;
                 // Subtle boundary glow + crisp coral-red road edge line
                 drawDynamicLine3d(c, m, vx, vy, vw, vh, curve, smoothEdgeY[ei], 0.20f, false,
-                        0.004f, edgeRgb, Math.round((lightTheme ? 32f : 42f) * eVis), bandFade, bands);
+                        0.004f, edgeRgb, Math.round((lightTheme ? 32f : 42f) * eVis), bandFade, bands, gapSide);
                 drawDynamicLine3d(c, m, vx, vy, vw, vh, curve, smoothEdgeY[ei], 0.095f, false,
-                        0.007f, edgeRgb, Math.round((lightTheme ? 185f : 215f) * eVis), bandFade, bands);
+                        0.007f, edgeRgb, Math.round((lightTheme ? 185f : 215f) * eVis), bandFade, bands, gapSide);
             }
         }
 
@@ -2223,6 +2609,9 @@ public final class HudRenderer {
             int aMax = lightTheme ? ((apPath || close) ? 195 : 72) : ((apPath || close) ? 185 : 58);
             drawFeatheredPath3d(c, m, vx, vy, vw, vh, curve, sEnd, hasLead, rgb, coreRgb, aMax);
         }
+
+        // 3b. Virtual intersection stop bar, crosswalk zebra & TBT turn guide ribbon (crisp above road & path)
+        drawVirtualIntersectionMarkings3d(c, m, vx, vy, vw, vh, curve);
 
         // 4. Stabilized neighboring vehicles + lead vehicle sorted farthest-first by 3D clip depth
         int trCount = trafficTracker.getVisibleTracks(visTracks);

@@ -173,6 +173,11 @@ public final class HudState {
     public int tbtTurnType = -1;
     public int tbtTurnInfo = -1;
     public int tbtTurnKindHint = -1;
+    public int tbtSideMask = 0;
+
+    // Headunit e-Horizon [STUBInfo]/[POSInfo] geometry (stride 4: [distM, angleDeg, lanes, complexFlag])
+    public float[] ehStubs = null;
+    public long ehMs = 0L;
     public long tbtTurnTypeMs = 0L;
     public long tbtTurnInfoMs = 0L;
     public String tbtAtcType = "";
@@ -318,6 +323,9 @@ public final class HudState {
         c.tbtTurnType = tbtTurnType;
         c.tbtTurnInfo = tbtTurnInfo;
         c.tbtTurnKindHint = tbtTurnKindHint;
+        c.tbtSideMask = tbtSideMask;
+        c.ehStubs = (ehStubs != null) ? (float[]) ehStubs.clone() : null;
+        c.ehMs = ehMs;
         c.tbtTurnTypeMs = tbtTurnTypeMs;
         c.tbtTurnInfoMs = tbtTurnInfoMs;
         c.tbtAtcType = tbtAtcType;
@@ -602,6 +610,43 @@ public final class HudState {
                     trafficLeads = parsed;
                     trafficMs = nowMs;
                 }
+            }
+        }
+
+        JSONObject eh = root.optJSONObject("ehorizon");
+        if (eh != null) {
+            tbtSideMask = eh.optInt("tbtSideMask", 0);
+            JSONArray stubsArr = eh.optJSONArray("stubs");
+            boolean fresh = eh.optBoolean("fresh", stubsArr != null && stubsArr.length() > 0);
+            if (fresh && stubsArr != null && stubsArr.length() > 0) {
+                int n = Math.min(8, stubsArr.length());
+                float[] parsed = new float[n * 4];
+                int outN = 0;
+                for (int i = 0; i < n; i++) {
+                    JSONObject st = stubsArr.optJSONObject(i);
+                    if (st == null) continue;
+                    parsed[outN * 4] = (float) st.optDouble("distM", 0.0);
+                    parsed[outN * 4 + 1] = (float) st.optDouble("angleDeg", 0.0);
+                    parsed[outN * 4 + 2] = (float) st.optDouble("lanes", 2.0);
+                    parsed[outN * 4 + 3] = st.optBoolean("complex", false) ? 1f : 0f;
+                    outN++;
+                }
+                if (outN > 0) {
+                    if (outN < n) {
+                        float[] trimmed = new float[outN * 4];
+                        System.arraycopy(parsed, 0, trimmed, 0, outN * 4);
+                        ehStubs = trimmed;
+                    } else {
+                        ehStubs = parsed;
+                    }
+                    ehMs = nowMs;
+                } else {
+                    ehStubs = null;
+                    ehMs = 0L;
+                }
+            } else {
+                ehStubs = null;
+                ehMs = 0L;
             }
         }
     }

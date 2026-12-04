@@ -54,6 +54,8 @@ public final class HudDebugWebServer {
     private float trafficRightFarD = 36.0f;
     private float trafficLaneOffset = 3.5f;
     private String roadScenario = "auto";
+    private String intersectionScenario = "auto";
+    private float intersectionDistM = 28.0f;
     private boolean manualMode = false;
 
     private volatile boolean running = false;
@@ -219,6 +221,51 @@ public final class HudDebugWebServer {
                 } else {
                     HudState.populateSyntheticModel(s, s.curveC2, 0f, 3.5f,
                             new float[]{0.82f, 0.96f, 0.95f, 0.78f}, -5.85f, 5.85f, 0.22f, 0.22f, now);
+                }
+
+                if ("cross4".equals(intersectionScenario)) {
+                    s.tbtDistM = Math.max(0, Math.round(intersectionDistM));
+                    s.tbtTurnInfo = 1; // TBT_LEFT
+                    s.tbtTurnType = -1;
+                    s.tbtSideMask = 0;
+                    s.ehStubs = new float[]{
+                            intersectionDistM, -90f, 3f, 1f,
+                            intersectionDistM, 90f, 3f, 1f
+                    };
+                    s.ehMs = now;
+                } else if ("t_left".equals(intersectionScenario)) {
+                    // Free-drive e-Horizon only (no TBT card)
+                    s.tbtDistM = 0;
+                    s.tbtTurnInfo = -1;
+                    s.tbtTurnType = -1;
+                    s.tbtSideMask = 0;
+                    s.ehStubs = new float[]{intersectionDistM, -90f, 3f, 0f};
+                    s.ehMs = now;
+                } else if ("t_right".equals(intersectionScenario)) {
+                    s.tbtDistM = Math.max(0, Math.round(intersectionDistM));
+                    s.tbtTurnInfo = 2; // TBT_RIGHT
+                    s.tbtTurnType = -1;
+                    s.tbtSideMask = 0;
+                    s.ehStubs = new float[]{intersectionDistM, 90f, 3f, 0f};
+                    s.ehMs = now;
+                } else if ("fork_right".equals(intersectionScenario)) {
+                    s.tbtDistM = Math.max(0, Math.round(intersectionDistM));
+                    s.tbtTurnInfo = 4; // TBT_SLIGHT_RIGHT
+                    s.tbtTurnType = -1;
+                    s.tbtSideMask = 0;
+                    s.ehStubs = new float[]{intersectionDistM, 34f, 2f, 0f};
+                    s.ehMs = now;
+                } else if ("roundabout".equals(intersectionScenario)) {
+                    s.tbtDistM = Math.max(0, Math.round(intersectionDistM));
+                    s.tbtTurnInfo = 5; // TBT_ROUNDABOUT
+                    s.tbtTurnType = -1;
+                    s.tbtSideMask = 0;
+                    s.ehStubs = null;
+                    s.ehMs = 0L;
+                } else if ("off".equals(intersectionScenario)) {
+                    s.tbtDistM = 0;
+                    s.ehStubs = null;
+                    s.ehMs = 0L;
                 }
             }
             return s;
@@ -464,6 +511,19 @@ public final class HudDebugWebServer {
                     simChanged = true;
                 }
             }
+            if (j.has("intersectionScenario")) {
+                String isc = j.optString("intersectionScenario", "auto").toLowerCase(Locale.US);
+                if ("auto".equals(isc) || "cross4".equals(isc) || "t_left".equals(isc)
+                        || "t_right".equals(isc) || "fork_right".equals(isc)
+                        || "roundabout".equals(isc) || "off".equals(isc)) {
+                    intersectionScenario = isc;
+                    simChanged = true;
+                }
+            }
+            if (j.has("intersectionDistM")) {
+                intersectionDistM = (float) Math.max(-15.0, Math.min(100.0, j.optDouble("intersectionDistM")));
+                simChanged = true;
+            }
 
             if (j.has("sdiType")) { manual.sdiType = j.optInt("sdiType"); simChanged = true; }
             if (j.has("sdiSpeedLimit")) { manual.sdiSpeedLimit = j.optInt("sdiSpeedLimit"); simChanged = true; }
@@ -699,6 +759,8 @@ public final class HudDebugWebServer {
             sim.put("trafficRightFarD", trafficRightFarD);
             sim.put("trafficLaneOffset", trafficLaneOffset);
             sim.put("roadScenario", roadScenario);
+            sim.put("intersectionScenario", intersectionScenario);
+            sim.put("intersectionDistM", intersectionDistM);
 
             sim.put("headLamp", manual.headLamp);
             sim.put("brakeLamp", manual.brakeLamp);

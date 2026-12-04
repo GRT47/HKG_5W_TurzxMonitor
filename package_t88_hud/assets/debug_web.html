@@ -326,6 +326,17 @@
           <button class="btn sm" data-val="fixed">고정 폴백</button>
         </div>
       </div>
+      <div class="row">
+        <span class="sub">가상 교차로</span>
+        <div class="seg" id="interScenSeg">
+          <button class="btn sm" data-val="auto">자동</button>
+          <button class="btn sm" data-val="cross4">사거리</button>
+          <button class="btn sm" data-val="t_left">자유 T좌</button>
+          <button class="btn sm" data-val="fork_right">우분기</button>
+          <button class="btn sm" data-val="roundabout">회전교차로</button>
+          <button class="btn sm" data-val="off">끄기</button>
+        </div>
+      </div>
       <div class="sl-box">
         <div class="sl-head"><span>전방 차량 거리 (m)</span><span class="sl-val" id="vLeadDist">36 m</span></div>
         <input type="range" id="rLeadDist" min="6" max="90" step="1">
@@ -689,6 +700,7 @@ function render() {
   document.getElementById('leadBrakeBtn').classList.toggle('active', !!m.hasLead && m.leadAccelMps2 < -1.5);
   document.getElementById('trafficBtn').classList.toggle('active', !!m.showTraffic);
   document.querySelectorAll('#roadScenSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.val === (m.roadScenario || 'auto')));
+  document.querySelectorAll('#interScenSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.val === (m.intersectionScenario || 'auto')));
   document.getElementById('rLeadDist').value = Math.round(m.leadDistM);
   document.getElementById('vLeadDist').textContent = Math.round(m.leadDistM) + ' m';
   document.getElementById('rLeadY').value = Math.round(m.leadYRightM * 10);
@@ -736,6 +748,7 @@ function wireEvents() {
   document.querySelectorAll('#ptSeg .btn').forEach(b => b.onclick = () => patchImmediate({pt: b.dataset.val}));
   document.querySelectorAll('#trafficModeSeg .btn').forEach(b => b.onclick = () => patchImmediate({trafficMode: b.dataset.val}));
   document.querySelectorAll('#roadScenSeg .btn').forEach(b => b.onclick = () => patchImmediate({roadScenario: b.dataset.val}));
+  document.querySelectorAll('#interScenSeg .btn').forEach(b => b.onclick = () => patchImmediate({intersectionScenario: b.dataset.val}));
   document.querySelectorAll('#car3dSeg .btn').forEach(b => b.onclick = () => patchImmediate({car3d: b.dataset.val === '1'}));
   document.querySelectorAll('#colorSwatches .swatch').forEach(el => el.onclick = () => patchImmediate({carColor: +el.dataset.col}));
 
