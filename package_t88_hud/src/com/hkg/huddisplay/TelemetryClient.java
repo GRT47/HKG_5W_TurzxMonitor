@@ -536,14 +536,12 @@ public final class TelemetryClient {
                 if (len < 18) return false;
                 boolean enabled = (buf[base + 8] & 0xFF) != 0;
                 float vCruise = bb.getFloat(base + 9);
-                float curvature = bb.getFloat(base + 14);
                 target.enabledKnown = true;
                 if (!target.selfdriveSeen) target.cruiseActive = enabled;
                 target.cruiseRawKph = (!Float.isNaN(vCruise) && vCruise > 0f && vCruise < 250f) ? Math.round(vCruise) : 0;
                 String g = target.gearPos != null ? target.gearPos.trim().toUpperCase(Locale.US) : "";
                 boolean nonDrive = "P".equals(g) || "R".equals(g) || "N".equals(g);
                 target.cruiseKph = (target.cruiseActive && !nonDrive && target.cruiseRawKph > 0) ? target.cruiseRawKph : 0;
-                if (!Float.isNaN(curvature) && Math.abs(curvature) < 0.5f) target.curveC2 = curvature;
                 return true;
             }
             case 5: { // carrotMan
@@ -596,7 +594,10 @@ public final class TelemetryClient {
             }
             case 9: { // modelV2
                 if (!ModelRoadGeometry.decodeModelV2Frame(buf, bb, base, len, scratch)) return false;
-                if (scratch.curveC2 != 0f || scratch.pathValid) target.curveC2 = scratch.curveC2;
+                if (scratch.pathValid || scratch.laneValid[1] || scratch.laneValid[2]
+                        || scratch.edgeValid[0] || scratch.edgeValid[1]) {
+                    target.curveC2 = scratch.curveC2;
+                }
                 target.laneConfPct = scratch.laneConfPct;
                 target.modelPathValid = scratch.pathValid;
                 if (scratch.pathValid) {

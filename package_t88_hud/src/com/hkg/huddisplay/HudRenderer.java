@@ -135,6 +135,7 @@ public final class HudRenderer {
     private float smoothSpeed = 0f;
     private float smoothSteer = 0f;
     private float smoothCurve = 0f;
+    private float smoothCamCurve = 0f;
     private float curEffCurve = 0f;
     private float curChaseYawDeg = 0f;
     private float smoothLeadDist = 0f;
@@ -561,6 +562,7 @@ public final class HudRenderer {
 
         if (standbyOnScreenOff && s.screenOff) {
             lastStandby = true;
+            smoothCamCurve = 0f;
             if (out3dState != null) out3dState.visible = false;
             return false;
         }
@@ -633,6 +635,7 @@ public final class HudRenderer {
             leadPitchIdx = -1;
             modelRoadBlend = 0f;
             modelSmoothInit = false;
+            smoothCamCurve = 0f;
         } else {
             trafficTracker.update(
                     dt,
@@ -808,12 +811,27 @@ public final class HudRenderer {
         String gear = (s.gearPos != null && !s.gearPos.isEmpty()) ? s.gearPos : "D";
         boolean parked = "P".equals(gear) || forceParkView;
 
-        float effCurve = Math.max(-0.0025f, Math.min(0.0025f, smoothCurve));
-        if (Math.abs(effCurve) < 1e-6f && Math.abs(smoothSteer) > 0.05f) {
-            effCurve = Math.max(-0.0025f, Math.min(0.0025f, -smoothSteer * 0.000025f));
+        float baseRoadCurve = Math.max(-0.0040f, Math.min(0.0040f, smoothCurve));
+        float roadCurveNow = baseRoadCurve;
+        if (modelSmoothInit && modelRoadBlend > 0.005f) {
+            float dynRoadCurve = ModelRoadGeometry.estimateRoadCurvature(
+                    smoothLaneY, smoothLaneProb, smoothEdgeY, smoothEdgeConf, smoothPathY, s.modelPathValid);
+            dynRoadCurve = Math.max(-0.0040f, Math.min(0.0040f, dynRoadCurve));
+            roadCurveNow = baseRoadCurve + (dynRoadCurve - baseRoadCurve) * modelRoadBlend;
         }
-        curEffCurve = effCurve;
-        curChaseYawDeg = parked ? 0f : Math.max(-6.5f, Math.min(6.5f, (curEffCurve / 0.0010f) * 4.2f));
+        curEffCurve = roadCurveNow;
+
+        boolean chaseActive = !parked && !"R".equals(gear);
+        float absCurve = Math.abs(roadCurveNow);
+        float camCurveGoal = (!chaseActive || absCurve <= 0.00010f)
+                ? 0f
+                : Math.signum(roadCurveNow) * (absCurve - 0.00010f);
+        float aCam = 1f - (float) Math.exp(-dt * 3.2f);
+        smoothCamCurve += (camCurveGoal - smoothCamCurve) * aCam;
+        if (!chaseActive && Math.abs(smoothCamCurve) < 1e-5f) smoothCamCurve = 0f;
+        curChaseYawDeg = chaseActive
+                ? (float) (9.0 * Math.tanh((smoothCamCurve / 0.0016f) * 0.85))
+                : 0f;
 
         float pb = parkFade * parkFade * parkFade * (parkFade * (parkFade * 6f - 15f) + 10f);
         synchronized (camLock) {
@@ -933,7 +951,9 @@ public final class HudRenderer {
 
             float omRaw = Math.min(1f, (float) Math.hypot(driveYawDeg / 35f, drivePitchDeg / 18f));
             float om = omRaw * omRaw * (3f - 2f * omRaw);
-            float dTgtX = -0.24f * (1f - om);
+            float pdwW = pe * (1f - om);
+            float curvePanX = 0.45f * (curChaseYawDeg / 9.0f) * (1f - pdwW);
+            float dTgtX = (-0.24f + curvePanX) * (1f - om);
             float dTgtY = 3.10f + (0.65f - 3.10f) * om;
             float dTgtZ = 0.0f;
             float birdExtra = Math.max(0f, drivePitchDeg - 18f) * 0.22f;
@@ -942,7 +962,6 @@ public final class HudRenderer {
             float dPitchDeg = 3.60f + drivePitchDeg;
             float dFov = 20.0f + (32.0f - 20.0f) * om;
 
-            float pdwW = pe * (1f - om);
             if (pdwW > 0.001f) {
                 dTgtX = dTgtX + (pdwFocusX - dTgtX) * pdwW;
                 dTgtY = dTgtY + (0.20f - dTgtY) * pdwW;

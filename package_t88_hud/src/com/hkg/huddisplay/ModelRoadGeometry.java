@@ -34,6 +34,8 @@ public final class ModelRoadGeometry {
 
         private final float[] tmpX = new float[MAX_RAW_PTS];
         private final float[] tmpY = new float[MAX_RAW_PTS];
+        private final float[] tmpLaneW = new float[NUM_LANES];
+        private final float[] tmpEdgeW = new float[NUM_EDGES];
 
         public void clear() {
             pathValid = false;
@@ -66,26 +68,16 @@ public final class ModelRoadGeometry {
         p = skipXyz(bb, p, end);
         if (p < 0) return false;
 
-        if (posN >= 6) {
-            int k1 = Math.max(1, posN / 3);
-            int k2 = Math.max(k1 + 1, (posN * 2) / 3);
-            float x1 = out.tmpX[k1], x2 = out.tmpX[k2];
-            float y0 = out.tmpY[0], dy1 = out.tmpY[k1] - y0, dy2 = out.tmpY[k2] - y0;
-            if (x1 > 2f && x2 > x1 + 2f) {
-                float c2 = ((dy2 / x2) - (dy1 / x1)) / (x2 - x1);
-                if (!Float.isNaN(c2) && Math.abs(c2) < 0.05f) out.curveC2 = c2;
-            }
-        }
         out.pathValid = resampleOntoStations(out.tmpX, out.tmpY, posN, 8f, 12f, out.pathY);
 
         // 2. velocity.x (i16_cm_list)
-        if (p + 2 > end) return true;
+        if (p + 2 > end) return finalizeRoadCurvature(out);
         int velCnt = bb.getShort(p) & 0xFFFF;
         p += 2 + velCnt * 2;
-        if (p > end) return true;
+        if (p > end) return finalizeRoadCurvature(out);
 
         // 3. laneLines (struct_list XYZ_SCHEMA -> u8 count!)
-        if (p + 1 > end) return true;
+        if (p + 1 > end) return finalizeRoadCurvature(out);
         int lineCnt = buf[p++] & 0xFF;
         for (int li = 0; li < lineCnt && p <= end; li++) {
             if (li < NUM_LANES) {
@@ -95,14 +87,14 @@ public final class ModelRoadGeometry {
                 }
             }
             p = skipXyz(bb, p, end);
-            if (p < 0) return true;
+            if (p < 0) return finalizeRoadCurvature(out);
         }
 
         // 4. laneLineProbs (f32_list: u16 count + count * f32)
-        if (p + 2 > end) return true;
+        if (p + 2 > end) return finalizeRoadCurvature(out);
         int probCnt = bb.getShort(p) & 0xFFFF;
         p += 2;
-        if (p + probCnt * 4 > end) return true;
+        if (p + probCnt * 4 > end) return finalizeRoadCurvature(out);
         for (int i = 0; i < probCnt && i < NUM_LANES; i++) {
             float pr = bb.getFloat(p + i * 4);
             if (!Float.isNaN(pr)) {
@@ -114,7 +106,7 @@ public final class ModelRoadGeometry {
         p += probCnt * 4;
 
         // 5. roadEdges (struct_list XYZ_SCHEMA -> u8 count!)
-        if (p + 1 > end) return true;
+        if (p + 1 > end) return finalizeRoadCurvature(out);
         int edgeCnt = buf[p++] & 0xFF;
         for (int ei = 0; ei < edgeCnt && p <= end; ei++) {
             if (ei < NUM_EDGES) {
@@ -124,14 +116,14 @@ public final class ModelRoadGeometry {
                 }
             }
             p = skipXyz(bb, p, end);
-            if (p < 0) return true;
+            if (p < 0) return finalizeRoadCurvature(out);
         }
 
         // 6. roadEdgeStds (f32_list: u16 count + count * f32)
-        if (p + 2 > end) return true;
+        if (p + 2 > end) return finalizeRoadCurvature(out);
         int stdCnt = bb.getShort(p) & 0xFFFF;
         p += 2;
-        if (p + stdCnt * 4 > end) return true;
+        if (p + stdCnt * 4 > end) return finalizeRoadCurvature(out);
         for (int i = 0; i < stdCnt && i < NUM_EDGES; i++) {
             float std = bb.getFloat(p + i * 4);
             if (!Float.isNaN(std) && std >= 0f) {
@@ -139,7 +131,7 @@ public final class ModelRoadGeometry {
             }
         }
 
-        return true;
+        return finalizeRoadCurvature(out);
     }
 
     private static int parseXyAndSkipZ(byte[] buf, ByteBuffer bb, int p, int end, float[] xOut, float[] yOut) {
@@ -232,6 +224,78 @@ public final class ModelRoadGeometry {
         float yPrev = evalY(stationY, s - 1.5f, 0f);
         float yNext = evalY(stationY, s + 1.5f, 0f);
         return clamp((yNext - yPrev) / 3.0f, -0.65f, 0.65f);
+    }
+
+    private static boolean finalizeRoadCurvature(ParsedModel out) {
+        for (int li = 0; li < NUM_LANES; li++) {
+            out.tmpLaneW[li] = out.laneValid[li] ? out.laneProb[li] : 0f;
+        }
+        for (int ei = 0; ei < NUM_EDGES; ei++) {
+            out.tmpEdgeW[ei] = out.edgeValid[ei] ? edgeConfidenceFromStd(out.edgeStd[ei]) : 0f;
+        }
+        out.curveC2 = estimateRoadCurvature(
+                out.laneY, out.tmpLaneW, out.edgeY, out.tmpEdgeW, out.pathY, out.pathValid);
+        return true;
+    }
+
+    /**
+     * Estimates quadratic curvature kappa (in y = y0 + c1*x + 0.5*kappa*x^2, right-positive)
+     * from a 12-station polyline using two forward lookahead triplets.
+     */
+    public static float polylineCurvature(float[] stationY) {
+        if (stationY == null || stationY.length < NUM_STATIONS) return 0f;
+        float s01a = (stationY[5] - stationY[2]) / (STATIONS_X[5] - STATIONS_X[2]);
+        float s12a = (stationY[8] - stationY[5]) / (STATIONS_X[8] - STATIONS_X[5]);
+        float kA = 2.0f * (s12a - s01a) / (STATIONS_X[8] - STATIONS_X[2]);
+
+        float s01b = (stationY[6] - stationY[3]) / (STATIONS_X[6] - STATIONS_X[3]);
+        float s12b = (stationY[9] - stationY[6]) / (STATIONS_X[9] - STATIONS_X[6]);
+        float kB = 2.0f * (s12b - s01b) / (STATIONS_X[9] - STATIONS_X[3]);
+
+        float k = 0.60f * kA + 0.40f * kB;
+        if (Float.isNaN(k)) return 0f;
+        return clamp(k, -0.015f, 0.015f);
+    }
+
+    /**
+     * Estimates physical road curvature primarily from Comma modelV2 lane lines and road edges
+     * (invariant to ego lane changes), falling back to predicted path only when lane/edge evidence is weak.
+     */
+    public static float estimateRoadCurvature(float[][] laneY, float[] laneProb,
+                                              float[][] edgeY, float[] edgeConf,
+                                              float[] pathY, boolean pathValid) {
+        float sumK = 0f;
+        float sumW = 0f;
+        if (laneY != null && laneProb != null) {
+            int ln = Math.min(NUM_LANES, Math.min(laneY.length, laneProb.length));
+            for (int li = 0; li < ln; li++) {
+                float p = laneProb[li];
+                if (p < 0.25f || laneY[li] == null) continue;
+                float baseW = (li == 1 || li == 2) ? 1.0f : 0.45f;
+                float w = baseW * p * p;
+                sumK += polylineCurvature(laneY[li]) * w;
+                sumW += w;
+            }
+        }
+        if (edgeY != null && edgeConf != null) {
+            int en = Math.min(NUM_EDGES, Math.min(edgeY.length, edgeConf.length));
+            for (int ei = 0; ei < en; ei++) {
+                float c = edgeConf[ei];
+                if (c < 0.20f || edgeY[ei] == null) continue;
+                float w = 0.70f * c * c;
+                sumK += polylineCurvature(edgeY[ei]) * w;
+                sumW += w;
+            }
+        }
+        if (sumW >= 0.15f) {
+            return clamp(sumK / sumW, -0.015f, 0.015f);
+        }
+        if (pathValid && pathY != null) {
+            float pk = polylineCurvature(pathY);
+            float res = (sumW > 0.01f) ? (sumK + pk * (0.15f - sumW)) / 0.15f : pk;
+            return clamp(res, -0.015f, 0.015f);
+        }
+        return 0f;
     }
 
     public static float edgeConfidenceFromStd(float std) {

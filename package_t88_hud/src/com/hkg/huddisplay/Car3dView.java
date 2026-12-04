@@ -1167,8 +1167,6 @@ public final class Car3dView extends TextureView implements TextureView.SurfaceT
             float baseWheelDeg = Math.signum(localState.steerDeg) * 33.2f * steerProg;
             float steerFlDeg = (localState.steerDeg >= 0f) ? (baseWheelDeg * 1.07f) : (baseWheelDeg * 0.93f);
             float steerFrDeg = (localState.steerDeg >= 0f) ? (baseWheelDeg * 0.93f) : (baseWheelDeg * 1.07f);
-            float steerLeadDeg = localState.parked ? 0f
-                    : Math.max(-1.6f, Math.min(1.6f, (-localState.steerDeg / 90f) * 1.1f));
             float revTgt = localState.reverse ? 1f : 0f;
             float revStep = dt / 0.18f;
             if (revAnim < revTgt) revAnim = Math.min(revTgt, revAnim + revStep);
@@ -1189,7 +1187,7 @@ public final class Car3dView extends TextureView implements TextureView.SurfaceT
                 parkBlend = b;
                 parkBlendInit = true;
                 float driveWeight = 1f - b;
-                carYawDeg = -steerLeadDeg * driveWeight;
+                carYawDeg = 0f;
             } else {
                 float parkTarget = localState.parked ? 1f : 0f;
                 if (!parkBlendInit) {
@@ -1207,7 +1205,7 @@ public final class Car3dView extends TextureView implements TextureView.SurfaceT
                 }
                 b = parkBlend * parkBlend * parkBlend * (parkBlend * (parkBlend * 6f - 15f) + 10f);
                 float driveWeight = 1f - b;
-                carYawDeg = Math.max(-7.5f, Math.min(7.5f, -(localState.chaseYawDeg + steerLeadDeg))) * driveWeight;
+                carYawDeg = Math.max(-8.5f, Math.min(8.5f, -localState.chaseYawDeg)) * driveWeight;
 
                 float dTgtX = -0.24f, dTgtY = 2.92f, dTgtZ = 0.0f;
                 float dDist = 25.92375f;
