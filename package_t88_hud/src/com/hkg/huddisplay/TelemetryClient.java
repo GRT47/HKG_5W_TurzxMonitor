@@ -538,7 +538,9 @@ public final class TelemetryClient {
                 float vCruise = bb.getFloat(base + 9);
                 target.enabledKnown = true;
                 if (!target.selfdriveSeen) target.cruiseActive = enabled;
-                target.cruiseRawKph = (!Float.isNaN(vCruise) && vCruise > 0f && vCruise < 250f) ? Math.round(vCruise) : 0;
+                if (!Float.isNaN(vCruise) && vCruise > 0f && vCruise < 250f) {
+                    target.cruiseRawKph = Math.round(vCruise);
+                }
                 String g = target.gearPos != null ? target.gearPos.trim().toUpperCase(Locale.US) : "";
                 boolean nonDrive = "P".equals(g) || "R".equals(g) || "N".equals(g);
                 target.cruiseKph = (target.cruiseActive && !nonDrive && target.cruiseRawKph > 0) ? target.cruiseRawKph : 0;
