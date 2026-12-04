@@ -153,6 +153,18 @@ public final class HudState {
     public float[] trafficLeads = null; // stride 4: [dRel, yRight, aLead, vAbs]
     public long trafficMs = 0L;
 
+    // Comma modelV2 real-time road geometry (sampled onto ModelRoadGeometry.STATIONS_X, right-positive)
+    public boolean modelValid = false;
+    public long modelMs = 0L;
+    public final float[] modelPathY = new float[ModelRoadGeometry.NUM_STATIONS];
+    public boolean modelPathValid = false;
+    public final float[][] modelLaneY = new float[ModelRoadGeometry.NUM_LANES][ModelRoadGeometry.NUM_STATIONS];
+    public final boolean[] modelLaneValid = new boolean[ModelRoadGeometry.NUM_LANES];
+    public final float[] modelLaneProb = new float[ModelRoadGeometry.NUM_LANES];
+    public final float[][] modelEdgeY = new float[ModelRoadGeometry.NUM_EDGES][ModelRoadGeometry.NUM_STATIONS];
+    public final boolean[] modelEdgeValid = new boolean[ModelRoadGeometry.NUM_EDGES];
+    public final float[] modelEdgeStd = new float[]{1.5f, 1.5f};
+
     public int sdiType = -1;
     public int sdiSpeedLimit = 0;
     public int sdiDistM = 0;
@@ -282,6 +294,21 @@ public final class HudState {
         c.leadAccelMps2 = leadAccelMps2;
         c.trafficLeads = trafficLeads;
         c.trafficMs = trafficMs;
+
+        c.modelValid = modelValid;
+        c.modelMs = modelMs;
+        System.arraycopy(modelPathY, 0, c.modelPathY, 0, ModelRoadGeometry.NUM_STATIONS);
+        c.modelPathValid = modelPathValid;
+        for (int i = 0; i < ModelRoadGeometry.NUM_LANES; i++) {
+            System.arraycopy(modelLaneY[i], 0, c.modelLaneY[i], 0, ModelRoadGeometry.NUM_STATIONS);
+            c.modelLaneValid[i] = modelLaneValid[i];
+            c.modelLaneProb[i] = modelLaneProb[i];
+        }
+        for (int i = 0; i < ModelRoadGeometry.NUM_EDGES; i++) {
+            System.arraycopy(modelEdgeY[i], 0, c.modelEdgeY[i], 0, ModelRoadGeometry.NUM_STATIONS);
+            c.modelEdgeValid[i] = modelEdgeValid[i];
+            c.modelEdgeStd[i] = modelEdgeStd[i];
+        }
 
         c.sdiType = sdiType;
         c.sdiSpeedLimit = sdiSpeedLimit;
@@ -626,6 +653,19 @@ public final class HudState {
                     (float) (56.0 + Math.cos(tSec * 0.25) * 2.5), 7.0f, 0.0f, 22f
             };
             s.trafficMs = System.currentTimeMillis();
+            float outerProb = (float) (0.68 + 0.14 * Math.sin(tSec * 0.4));
+            populateSyntheticModel(
+                    s,
+                    s.curveC2,
+                    0f,
+                    3.5f,
+                    new float[]{outerProb, 0.96f, 0.95f, outerProb},
+                    -5.85f,
+                    5.85f,
+                    0.22f,
+                    0.22f,
+                    s.trafficMs
+            );
         }
 
         int[] demoTurns = new int[]{12, 13, 102, 101, 14, 132, 153, 201};
@@ -667,5 +707,37 @@ public final class HudState {
         s.hvacRecirc = true; s.hvacBlowerStep = 3; s.hvacBlowerMode = 2;
         s.hvacDrTempC = 21.5; s.inCarTempC = 22.5; s.outdoorTempC = 18.0;
         return s;
+    }
+
+    public static void populateSyntheticModel(HudState s, float curveC2, float egoLatShift, float laneW,
+                                              float[] laneProbs, float leftEdgeLat, float rightEdgeLat,
+                                              float leftEdgeStd, float rightEdgeStd, long nowMs) {
+        if (s == null) return;
+        float[] baseLaneOffsets = new float[]{-1.5f * laneW, -0.5f * laneW, 0.5f * laneW, 1.5f * laneW};
+        for (int si = 0; si < ModelRoadGeometry.NUM_STATIONS; si++) {
+            float x = ModelRoadGeometry.STATIONS_X[si];
+            float curveY = 0.5f * curveC2 * x * x;
+            // Path blends back toward target lane center if egoLatShift != 0 (smooth lane-change trajectory)
+            float shiftRemain = (x <= 35f) ? egoLatShift * (1f - x / 35f) : 0f;
+            float laneRefY = curveY - egoLatShift;
+            s.modelPathY[si] = laneRefY + shiftRemain;
+            for (int li = 0; li < ModelRoadGeometry.NUM_LANES; li++) {
+                s.modelLaneY[li][si] = laneRefY + baseLaneOffsets[li];
+            }
+            s.modelEdgeY[0][si] = laneRefY + leftEdgeLat;
+            s.modelEdgeY[1][si] = laneRefY + rightEdgeLat;
+        }
+        s.modelPathValid = true;
+        for (int li = 0; li < ModelRoadGeometry.NUM_LANES; li++) {
+            float pr = (laneProbs != null && li < laneProbs.length) ? laneProbs[li] : 0f;
+            s.modelLaneProb[li] = Math.max(0f, Math.min(1f, pr));
+            s.modelLaneValid[li] = pr > 0.05f;
+        }
+        s.modelEdgeValid[0] = leftEdgeStd < 1.2f;
+        s.modelEdgeValid[1] = rightEdgeStd < 1.2f;
+        s.modelEdgeStd[0] = leftEdgeStd;
+        s.modelEdgeStd[1] = rightEdgeStd;
+        s.modelValid = true;
+        s.modelMs = nowMs;
     }
 }

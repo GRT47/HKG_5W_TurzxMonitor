@@ -46,6 +46,7 @@ public final class TelemetryClient {
     private final Context context;
     private final Object stateLock = new Object();
     private final HudState state = new HudState();
+    private final ModelRoadGeometry.ParsedModel parsedModelScratch = new ModelRoadGeometry.ParsedModel();
 
     private volatile boolean running = false;
     private volatile boolean demoMode = false;
@@ -406,7 +407,7 @@ public final class TelemetryClient {
                     if (opcode == 2 && payload.length >= 12) {
                         long now = System.currentTimeMillis();
                         synchronized (stateLock) {
-                            if (decodeCvs1Payload(payload, state, now)) {
+                            if (decodeCvs1Payload(payload, state, now, parsedModelScratch)) {
                                 state.commaConnected = true;
                                 state.commaDirectConnected = true;
                                 state.commaLastRxMs = now;
@@ -454,7 +455,7 @@ public final class TelemetryClient {
         }
     }
 
-    private static boolean decodeCvs1Payload(byte[] buf, HudState target, long nowMs) {
+    private static boolean decodeCvs1Payload(byte[] buf, HudState target, long nowMs, ModelRoadGeometry.ParsedModel scratch) {
         if (buf.length < 12) return false;
         if (buf[0] == 'C' && buf[1] == 'V' && buf[2] == 'B' && buf[3] == '1') {
             int count = (buf[4] & 0xFF) | ((buf[5] & 0xFF) << 8);
@@ -465,15 +466,16 @@ public final class TelemetryClient {
                         | ((buf[off + 2] & 0xFF) << 16) | ((buf[off + 3] & 0xFF) << 24);
                 off += 4;
                 if (fLen <= 0 || off + fLen > buf.length) break;
-                if (decodeSingleCvs1Frame(buf, off, fLen, target, nowMs)) ok = true;
+                if (decodeSingleCvs1Frame(buf, off, fLen, target, nowMs, scratch)) ok = true;
                 off += fLen;
             }
             return ok;
         }
-        return decodeSingleCvs1Frame(buf, 0, buf.length, target, nowMs);
+        return decodeSingleCvs1Frame(buf, 0, buf.length, target, nowMs, scratch);
     }
 
-    private static boolean decodeSingleCvs1Frame(byte[] buf, int base, int len, HudState target, long nowMs) {
+    private static boolean decodeSingleCvs1Frame(byte[] buf, int base, int len, HudState target, long nowMs,
+                                                 ModelRoadGeometry.ParsedModel scratch) {
         if (len < 9 || base < 0 || base + len > buf.length) return false;
         if (buf[base] != 'C' || buf[base + 1] != 'V' || buf[base + 2] != 'S' || buf[base + 3] != '1') return false;
         int svc = buf[base + 4] & 0xFF;
@@ -593,45 +595,29 @@ public final class TelemetryClient {
                 return true;
             }
             case 9: { // modelV2
-                int end = base + len, p = base + 16;
-                if (p + 2 > end) return false;
-                int nx = bb.getShort(p) & 0xFFFF; p += 2;
-                if (nx <= 0 || nx > 64 || p + nx * 2 + 2 > end) return false;
-                int xStart = p; p += nx * 2;
-                int ny = bb.getShort(p) & 0xFFFF; p += 2;
-                if (ny <= 0 || ny > 64 || p + ny * 2 > end) return false;
-                int yStart = p; p += ny * 2;
-                int n = Math.min(nx, ny);
-                if (n >= 6) {
-                    int k1 = Math.max(1, n / 3), k2 = Math.max(k1 + 1, (n * 2) / 3);
-                    float x1 = (bb.getShort(xStart + k1 * 2) & 0xFFFF) * 0.01f;
-                    float x2 = (bb.getShort(xStart + k2 * 2) & 0xFFFF) * 0.01f;
-                    float y0 = bb.getShort(yStart) * 0.001f;
-                    float dy1 = (bb.getShort(yStart + k1 * 2) * 0.001f) - y0;
-                    float dy2 = (bb.getShort(yStart + k2 * 2) * 0.001f) - y0;
-                    if (x1 > 2f && x2 > x1 + 2f) {
-                        float c2 = ((dy2 / x2) - (dy1 / x1)) / (x2 - x1);
-                        if (!Float.isNaN(c2) && Math.abs(c2) < 0.05f) target.curveC2 = c2;
+                if (!ModelRoadGeometry.decodeModelV2Frame(buf, bb, base, len, scratch)) return false;
+                if (scratch.curveC2 != 0f || scratch.pathValid) target.curveC2 = scratch.curveC2;
+                target.laneConfPct = scratch.laneConfPct;
+                target.modelPathValid = scratch.pathValid;
+                if (scratch.pathValid) {
+                    System.arraycopy(scratch.pathY, 0, target.modelPathY, 0, ModelRoadGeometry.NUM_STATIONS);
+                }
+                for (int li = 0; li < ModelRoadGeometry.NUM_LANES; li++) {
+                    target.modelLaneValid[li] = scratch.laneValid[li];
+                    target.modelLaneProb[li] = scratch.laneProb[li];
+                    if (scratch.laneValid[li]) {
+                        System.arraycopy(scratch.laneY[li], 0, target.modelLaneY[li], 0, ModelRoadGeometry.NUM_STATIONS);
                     }
                 }
-                for (int s = 0; s < 2 && p + 2 <= end; s++) {
-                    int cnt = bb.getShort(p) & 0xFFFF; p += 2 + cnt * 2;
-                }
-                if (p + 2 <= end) {
-                    int lineCnt = bb.getShort(p) & 0xFFFF; p += 2;
-                    for (int li = 0; li < lineCnt && li < 8 && p + 2 <= end; li++) {
-                        for (int ax = 0; ax < 3 && p + 2 <= end; ax++) {
-                            int pts = bb.getShort(p) & 0xFFFF; p += 2 + pts * 2;
-                        }
-                    }
-                    if (p + 2 <= end) {
-                        int probCnt = bb.getShort(p) & 0xFFFF; p += 2;
-                        if (probCnt >= 3 && p + probCnt * 4 <= end) {
-                            float best = Math.max(bb.getFloat(p + 4), bb.getFloat(p + 8));
-                            if (!Float.isNaN(best) && best >= 0f && best <= 1f) target.laneConfPct = Math.round(best * 100f);
-                        }
+                for (int ei = 0; ei < ModelRoadGeometry.NUM_EDGES; ei++) {
+                    target.modelEdgeValid[ei] = scratch.edgeValid[ei];
+                    target.modelEdgeStd[ei] = scratch.edgeStd[ei];
+                    if (scratch.edgeValid[ei]) {
+                        System.arraycopy(scratch.edgeY[ei], 0, target.modelEdgeY[ei], 0, ModelRoadGeometry.NUM_STATIONS);
                     }
                 }
+                target.modelValid = true;
+                target.modelMs = nowMs;
                 return true;
             }
             case 13: { // radarState

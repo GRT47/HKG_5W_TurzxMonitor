@@ -53,6 +53,7 @@ public final class HudDebugWebServer {
     private float trafficRightNearD = 12.0f;
     private float trafficRightFarD = 36.0f;
     private float trafficLaneOffset = 3.5f;
+    private String roadScenario = "auto";
     private boolean manualMode = false;
 
     private volatile boolean running = false;
@@ -205,6 +206,20 @@ public final class HudDebugWebServer {
                 s.trafficMs = now;
             } else {
                 s.trafficLeads = null;
+            }
+            if (!parked) {
+                if ("narrow".equals(roadScenario)) {
+                    HudState.populateSyntheticModel(s, s.curveC2, 0f, 3.1f,
+                            new float[]{0f, 0.96f, 0.95f, 0f}, -2.15f, 2.15f, 0.18f, 0.18f, now);
+                } else if ("lane_change".equals(roadScenario)) {
+                    HudState.populateSyntheticModel(s, s.curveC2, 1.45f, 3.5f,
+                            new float[]{0.68f, 0.93f, 0.92f, 0.86f}, -5.85f, 5.85f, 0.22f, 0.22f, now);
+                } else if ("fixed".equals(roadScenario)) {
+                    s.modelValid = false;
+                } else {
+                    HudState.populateSyntheticModel(s, s.curveC2, 0f, 3.5f,
+                            new float[]{0.82f, 0.96f, 0.95f, 0.78f}, -5.85f, 5.85f, 0.22f, 0.22f, now);
+                }
             }
             return s;
         }
@@ -442,6 +457,13 @@ public final class HudDebugWebServer {
             if (j.has("leadYRightM")) { manual.leadYRightM = (float) j.optDouble("leadYRightM"); simChanged = true; }
             if (j.has("leadAccelMps2")) { manual.leadAccelMps2 = (float) j.optDouble("leadAccelMps2"); simChanged = true; }
             if (j.has("laneConfPct")) { manual.laneConfPct = (float) j.optDouble("laneConfPct"); simChanged = true; }
+            if (j.has("roadScenario")) {
+                String rs = j.optString("roadScenario", "auto").toLowerCase(Locale.US);
+                if ("narrow".equals(rs) || "lane_change".equals(rs) || "fixed".equals(rs) || "auto".equals(rs)) {
+                    roadScenario = rs;
+                    simChanged = true;
+                }
+            }
 
             if (j.has("sdiType")) { manual.sdiType = j.optInt("sdiType"); simChanged = true; }
             if (j.has("sdiSpeedLimit")) { manual.sdiSpeedLimit = j.optInt("sdiSpeedLimit"); simChanged = true; }
@@ -676,6 +698,7 @@ public final class HudDebugWebServer {
             sim.put("trafficRightNearD", trafficRightNearD);
             sim.put("trafficRightFarD", trafficRightFarD);
             sim.put("trafficLaneOffset", trafficLaneOffset);
+            sim.put("roadScenario", roadScenario);
 
             sim.put("headLamp", manual.headLamp);
             sim.put("brakeLamp", manual.brakeLamp);

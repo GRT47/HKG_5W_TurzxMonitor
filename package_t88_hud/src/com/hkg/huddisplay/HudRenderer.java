@@ -151,6 +151,15 @@ public final class HudRenderer {
     private int trafficMode = HudState.TRAFFIC_CLEAN;
     private float[] navPitches = null;
 
+    // Smoothed Comma modelV2 road geometry state (0 = fixed fallback, 1 = live modelV2)
+    private float modelRoadBlend = 0f;
+    private boolean modelSmoothInit = false;
+    private final float[] smoothPathY = new float[ModelRoadGeometry.NUM_STATIONS];
+    private final float[][] smoothLaneY = new float[ModelRoadGeometry.NUM_LANES][ModelRoadGeometry.NUM_STATIONS];
+    private final float[] smoothLaneProb = new float[ModelRoadGeometry.NUM_LANES];
+    private final float[][] smoothEdgeY = new float[ModelRoadGeometry.NUM_EDGES][ModelRoadGeometry.NUM_STATIONS];
+    private final float[] smoothEdgeConf = new float[ModelRoadGeometry.NUM_EDGES];
+
     public void setTrafficMode(int mode) {
         this.trafficMode = (mode == HudState.TRAFFIC_WIDE) ? HudState.TRAFFIC_WIDE : HudState.TRAFFIC_CLEAN;
     }
@@ -614,6 +623,7 @@ public final class HudRenderer {
         }
         String gearNow = (s.gearPos != null && !s.gearPos.isEmpty()) ? s.gearPos : "D";
         boolean parkedNow = "P".equals(gearNow) || forceParkView;
+        long wallNowMs = System.currentTimeMillis();
         if (parkedNow) {
             trafficTracker.reset();
             prevHasLead = false;
@@ -621,10 +631,12 @@ public final class HudRenderer {
             leadCoastSec = 0f;
             leadNavIdx = -1;
             leadPitchIdx = -1;
+            modelRoadBlend = 0f;
+            modelSmoothInit = false;
         } else {
             trafficTracker.update(
                     dt,
-                    System.currentTimeMillis(),
+                    wallNowMs,
                     Math.max(0, Math.round(smoothSpeed)),
                     gearNow,
                     leadAlpha > 0.01f && smoothLeadDist > 0.5f,
@@ -635,6 +647,72 @@ public final class HudRenderer {
                     s.commaConnected || s.commaDirectConnected,
                     trafficMode
             );
+            boolean hasModel = s.modelValid && (wallNowMs - s.modelMs) < 1500L;
+            if (hasModel) {
+                modelRoadBlend = Math.min(1f, modelRoadBlend + dt / 0.45f);
+                float aGeom = 1f - (float) Math.exp(-dt * 8.5f);
+                float aProb = 1f - (float) Math.exp(-dt * 5.0f);
+                if (!modelSmoothInit) {
+                    modelSmoothInit = true;
+                    if (s.modelPathValid) {
+                        System.arraycopy(s.modelPathY, 0, smoothPathY, 0, ModelRoadGeometry.NUM_STATIONS);
+                    } else {
+                        for (int si = 0; si < ModelRoadGeometry.NUM_STATIONS; si++) {
+                            float x = ModelRoadGeometry.STATIONS_X[si];
+                            smoothPathY[si] = 0.5f * curEffCurve * x * x;
+                        }
+                    }
+                    for (int li = 0; li < ModelRoadGeometry.NUM_LANES; li++) {
+                        if (s.modelLaneValid[li]) {
+                            System.arraycopy(s.modelLaneY[li], 0, smoothLaneY[li], 0, ModelRoadGeometry.NUM_STATIONS);
+                            smoothLaneProb[li] = s.modelLaneProb[li];
+                        } else {
+                            smoothLaneProb[li] = 0f;
+                        }
+                    }
+                    for (int ei = 0; ei < ModelRoadGeometry.NUM_EDGES; ei++) {
+                        if (s.modelEdgeValid[ei]) {
+                            System.arraycopy(s.modelEdgeY[ei], 0, smoothEdgeY[ei], 0, ModelRoadGeometry.NUM_STATIONS);
+                            smoothEdgeConf[ei] = ModelRoadGeometry.edgeConfidenceFromStd(s.modelEdgeStd[ei]);
+                        } else {
+                            smoothEdgeConf[ei] = 0f;
+                        }
+                    }
+                } else {
+                    if (s.modelPathValid) {
+                        for (int si = 0; si < ModelRoadGeometry.NUM_STATIONS; si++) {
+                            smoothPathY[si] += (s.modelPathY[si] - smoothPathY[si]) * aGeom;
+                        }
+                    }
+                    for (int li = 0; li < ModelRoadGeometry.NUM_LANES; li++) {
+                        float tgtP = s.modelLaneValid[li] ? s.modelLaneProb[li] : 0f;
+                        boolean snapGeo = s.modelLaneValid[li] && smoothLaneProb[li] < 0.05f;
+                        if (s.modelLaneValid[li]) {
+                            for (int si = 0; si < ModelRoadGeometry.NUM_STATIONS; si++) {
+                                if (snapGeo) smoothLaneY[li][si] = s.modelLaneY[li][si];
+                                else smoothLaneY[li][si] += (s.modelLaneY[li][si] - smoothLaneY[li][si]) * aGeom;
+                            }
+                        }
+                        smoothLaneProb[li] += (tgtP - smoothLaneProb[li]) * aProb;
+                    }
+                    for (int ei = 0; ei < ModelRoadGeometry.NUM_EDGES; ei++) {
+                        float tgtC = s.modelEdgeValid[ei] ? ModelRoadGeometry.edgeConfidenceFromStd(s.modelEdgeStd[ei]) : 0f;
+                        boolean snapGeo = s.modelEdgeValid[ei] && smoothEdgeConf[ei] < 0.05f;
+                        if (s.modelEdgeValid[ei]) {
+                            for (int si = 0; si < ModelRoadGeometry.NUM_STATIONS; si++) {
+                                if (snapGeo) smoothEdgeY[ei][si] = s.modelEdgeY[ei][si];
+                                else smoothEdgeY[ei][si] += (s.modelEdgeY[ei][si] - smoothEdgeY[ei][si]) * aGeom;
+                            }
+                        }
+                        smoothEdgeConf[ei] += (tgtC - smoothEdgeConf[ei]) * aProb;
+                    }
+                }
+            } else {
+                modelRoadBlend = Math.max(0f, modelRoadBlend - dt / 0.65f);
+                if (modelRoadBlend <= 0.001f) {
+                    modelSmoothInit = false;
+                }
+            }
         }
         if (!parkAnimInit) {
             parkAnimInit = true;
@@ -1782,6 +1860,147 @@ public final class HudRenderer {
         return u * u;
     }
 
+    private float dynPathCenterX(float s, float curve) {
+        float fixedX = 0.5f * curve * s * s;
+        if (modelRoadBlend <= 0.005f || !modelSmoothInit) return fixedX;
+        float dynX = ModelRoadGeometry.evalY(smoothPathY, s, curve);
+        return fixedX + (dynX - fixedX) * modelRoadBlend;
+    }
+
+    private float dynPathYawRad(float s, float curve) {
+        float fixedYaw = curve * s;
+        if (modelRoadBlend <= 0.005f || !modelSmoothInit) return fixedYaw;
+        float dynYaw = (float) Math.atan(ModelRoadGeometry.evalSlope(smoothPathY, s));
+        return fixedYaw + (dynYaw - fixedYaw) * modelRoadBlend;
+    }
+
+    private float dynPathLatScale() {
+        if (modelRoadBlend <= 0.05f || !modelSmoothInit) return 1f;
+        if (smoothLaneProb[1] > 0.45f && smoothLaneProb[2] > 0.45f) {
+            float egoW = smoothLaneY[2][2] - smoothLaneY[1][2];
+            float targetScale = Math.max(0.62f, Math.min(1.0f, (egoW - 0.35f) / 3.44f));
+            return 1f + (targetScale - 1f) * modelRoadBlend;
+        }
+        return 1f;
+    }
+
+    private static float smoothRange01(float edge0, float edge1, float x) {
+        if (edge1 <= edge0) return x >= edge1 ? 1f : 0f;
+        float t = Math.max(0f, Math.min(1f, (x - edge0) / (edge1 - edge0)));
+        return t * t * (3f - 2f * t);
+    }
+
+    private float dynAsphaltBoundY(float s, float curve, boolean rightSide) {
+        int ei = rightSide ? 1 : 0;
+        int outerIdx = rightSide ? 3 : 0;
+        int innerIdx = rightSide ? 2 : 1;
+        float sign = rightSide ? 1f : -1f;
+        boolean hasEdge = smoothEdgeConf[ei] > 0.15f;
+        boolean hasOuter = smoothLaneProb[outerIdx] > 0.25f;
+        boolean hasInner = smoothLaneProb[innerIdx] > 0.25f;
+
+        if (hasEdge && hasOuter) {
+            float ey = ModelRoadGeometry.evalY(smoothEdgeY[ei], s, curve);
+            float oy = ModelRoadGeometry.evalY(smoothLaneY[outerIdx], s, curve) + sign * 0.25f;
+            return rightSide ? Math.max(ey, oy) : Math.min(ey, oy);
+        }
+        if (hasEdge) {
+            return ModelRoadGeometry.evalY(smoothEdgeY[ei], s, curve);
+        }
+        if (hasOuter) {
+            return ModelRoadGeometry.evalY(smoothLaneY[outerIdx], s, curve) + sign * 0.45f;
+        }
+        if (hasInner) {
+            return ModelRoadGeometry.evalY(smoothLaneY[innerIdx], s, curve) + sign * 2.1f;
+        }
+        return 0.5f * curve * s * s + sign * 5.8f;
+    }
+
+    private void fillDynamicRoadBand(Canvas c, float[] m, float vx, float vy, float vw, float vh,
+                                     float curve, float sA, float sB, int color, float stepM) {
+        if (sB <= sA + 0.05f || ((color >>> 24) & 0xFF) == 0) return;
+        path.reset();
+        boolean any = false;
+        float s = sA;
+        while (s < sB - 0.01f) {
+            float sn = Math.min(sB, s + stepM);
+            float l0 = dynAsphaltBoundY(s, curve, false), r0 = dynAsphaltBoundY(s, curve, true);
+            if (r0 < l0 + 2.0f) { float mid = 0.5f * (l0 + r0); l0 = mid - 1.0f; r0 = mid + 1.0f; }
+            float l1 = dynAsphaltBoundY(sn, curve, false), r1 = dynAsphaltBoundY(sn, curve, true);
+            if (r1 < l1 + 2.0f) { float mid = 0.5f * (l1 + r1); l1 = mid - 1.0f; r1 = mid + 1.0f; }
+            if (clipAddQuad(path, m, vx, vy, vw, vh,
+                    l0, 0f, -s,
+                    r0, 0f, -s,
+                    r1, 0f, -sn,
+                    l1, 0f, -sn)) {
+                any = true;
+            }
+            s = sn;
+        }
+        if (any) {
+            pFill.setShader(null);
+            pFill.setColor(color);
+            c.drawPath(path, pFill);
+        }
+    }
+
+    private void drawDynamicLine3d(Canvas c, float[] m, float vx, float vy, float vw, float vh,
+                                   float curve, float[] stationY, float halfW, boolean dashed,
+                                   float yElev, int baseRgb, int baseAlpha, float[] bandFade, float[][] bands) {
+        if (baseAlpha <= 1) return;
+        for (int b = 0; b < bands.length; b++) {
+            int col = (Math.max(0, Math.min(255, Math.round(baseAlpha * bandFade[b]))) << 24) | (baseRgb & 0xFFFFFF);
+            if (((col >>> 24) & 0xFF) <= 1) continue;
+            path.reset();
+            boolean any = false;
+            if (!dashed) {
+                for (int i = 0; i < ROAD_3D_S.length - 1; i++) {
+                    float s0 = Math.max(bands[b][0], ROAD_3D_S[i]);
+                    float s1 = Math.min(bands[b][1], ROAD_3D_S[i + 1]);
+                    if (s1 <= s0 + 0.01f) continue;
+                    float y0 = ModelRoadGeometry.evalY(stationY, s0, curve);
+                    float y1 = ModelRoadGeometry.evalY(stationY, s1, curve);
+                    float ds = s1 - s0, dy = y1 - y0;
+                    float segLen = Math.max(0.01f, (float) Math.hypot(ds, dy));
+                    float nx = (ds / segLen) * halfW, nz = (dy / segLen) * halfW;
+                    if (clipAddQuad(path, m, vx, vy, vw, vh,
+                            y0 - nx, yElev, -s0 - nz,
+                            y0 + nx, yElev, -s0 + nz,
+                            y1 + nx, yElev, -s1 + nz,
+                            y1 - nx, yElev, -s1 - nz)) {
+                        any = true;
+                    }
+                }
+            } else {
+                float dashLen = 3.5f, period = 7.0f;
+                float shift = phase % period;
+                float sStart = (float) Math.floor((bands[b][0] + shift) / period) * period - shift;
+                for (float ds0 = sStart; ds0 < bands[b][1]; ds0 += period) {
+                    float s0 = Math.max(bands[b][0], ds0);
+                    float s1 = Math.min(bands[b][1], ds0 + dashLen);
+                    if (s1 <= s0 + 0.05f) continue;
+                    float y0 = ModelRoadGeometry.evalY(stationY, s0, curve);
+                    float y1 = ModelRoadGeometry.evalY(stationY, s1, curve);
+                    float ds = s1 - s0, dy = y1 - y0;
+                    float segLen = Math.max(0.01f, (float) Math.hypot(ds, dy));
+                    float nx = (ds / segLen) * halfW, nz = (dy / segLen) * halfW;
+                    if (clipAddQuad(path, m, vx, vy, vw, vh,
+                            y0 - nx, yElev, -s0 - nz,
+                            y0 + nx, yElev, -s0 + nz,
+                            y1 + nx, yElev, -s1 + nz,
+                            y1 - nx, yElev, -s1 - nz)) {
+                        any = true;
+                    }
+                }
+            }
+            if (any) {
+                pFill.setShader(null);
+                pFill.setColor(col);
+                c.drawPath(path, pFill);
+            }
+        }
+    }
+
     private void drawFeatheredPath3d(Canvas c, float[] m, float vx, float vy, float vw, float vh,
                                      float curve, float sEnd, boolean hasLead,
                                      int edgeRgb, int coreRgb, int aMax) {
@@ -1819,6 +2038,7 @@ public final class HudRenderer {
         nS = uniq;
         if (nS < 2) return;
 
+        float latScale = dynPathLatScale();
         int nPts = 0;
         for (int si = 0; si < nS - 1; si++) {
             float s0 = pathS[si], s1 = pathS[si + 1];
@@ -1826,12 +2046,13 @@ public final class HudRenderer {
             float la1 = pathLongAlpha(s1, fadeStart, sEnd) * aMax;
             if (la0 <= 0.1f && la1 <= 0.1f) continue;
 
-            float cx0 = 0.5f * curve * s0 * s0, cx1 = 0.5f * curve * s1 * s1;
-            float cos0 = (float) Math.cos(curve * s0), sin0 = (float) Math.sin(curve * s0);
-            float cos1 = (float) Math.cos(curve * s1), sin1 = (float) Math.sin(curve * s1);
+            float cx0 = dynPathCenterX(s0, curve), cx1 = dynPathCenterX(s1, curve);
+            float th0 = dynPathYawRad(s0, curve), th1 = dynPathYawRad(s1, curve);
+            float cos0 = (float) Math.cos(th0), sin0 = (float) Math.sin(th0);
+            float cos1 = (float) Math.cos(th1), sin1 = (float) Math.sin(th1);
 
             for (int li = 0; li < PATH_LAT_X.length - 1; li++) {
-                float lx0 = PATH_LAT_X[li], lx1 = PATH_LAT_X[li + 1];
+                float lx0 = PATH_LAT_X[li] * latScale, lx1 = PATH_LAT_X[li + 1] * latScale;
                 float aL0 = la0 * PATH_LAT_A[li], aR0 = la0 * PATH_LAT_A[li + 1];
                 float aL1 = la1 * PATH_LAT_A[li], aR1 = la1 * PATH_LAT_A[li + 1];
                 float cL = PATH_LAT_C[li], cR = PATH_LAT_C[li + 1];
@@ -1856,76 +2077,116 @@ public final class HudRenderer {
         float curve = curEffCurve;
         float[] m = camVpMat;
 
-        // 1. Subtle 3D asphalt surface in 3 distance fade bands
-        int roadC0 = lightTheme ? 0x16334155 : 0x10FFFFFF;
-        int roadC1 = lightTheme ? 0x0B334155 : 0x07FFFFFF;
-        fillRoadBand(c, m, vx, vy, vw, vh, curve, -48f, 44f, -8.8f, 8.8f, roadC0, 8f);
-        fillRoadBand(c, m, vx, vy, vw, vh, curve, 44f, 118f, -8.8f, 8.8f, roadC1, 14f);
+        float dynW = modelSmoothInit ? modelRoadBlend : 0f;
+        float fixedW = 1f - dynW;
 
-        // 2. Shoulder / dashed / ego lane lines (exact world-space dash phase)
-        int[][] lineRgbA = lightTheme
-                ? new int[][]{{148, 156, 170, 128}, {100, 110, 128, 155}, {68, 78, 96, 220}}
-                : new int[][]{{160, 164, 172, 120}, {230, 232, 236, 150}, {245, 245, 247, 232}};
-        float[] lats = {8.75f, 5.25f, 1.75f};
-        float[] widths = {0.06f, 0.06f, 0.075f};
-        float[] bandFade = {1.0f, 0.52f, 0.18f};
-        float[][] bands = {{-48f, 44f}, {44f, 86f}, {86f, 128f}};
+        float[] bandFade = {1.0f, 0.55f, 0.22f};
+        float[][] bands = {{-48f, 44f}, {44f, 76f}, {76f, 112f}};
 
-        for (int k = 0; k < 3; k++) {
-            int baseRgb = (lineRgbA[k][0] << 16) | (lineRgbA[k][1] << 8) | lineRgbA[k][2];
-            int baseA = lineRgbA[k][3];
-            boolean dashed = (k == 1);
-            for (int b = 0; b < 3; b++) {
-                int col = (Math.round(baseA * bandFade[b]) << 24) | baseRgb;
-                path.reset();
-                boolean any = false;
-                if (!dashed) {
-                    for (int i = 0; i < ROAD_3D_S.length - 1; i++) {
-                        float s0 = Math.max(bands[b][0], ROAD_3D_S[i]);
-                        float s1 = Math.min(bands[b][1], ROAD_3D_S[i + 1]);
-                        if (s1 <= s0 + 0.01f) continue;
-                        float cx0 = 0.5f * curve * s0 * s0, cx1 = 0.5f * curve * s1 * s1;
-                        float cos0 = (float) Math.cos(curve * s0), sin0 = (float) Math.sin(curve * s0);
-                        float cos1 = (float) Math.cos(curve * s1), sin1 = (float) Math.sin(curve * s1);
-                        for (int side = -1; side <= 1; side += 2) {
-                            float lat = side * lats[k], w = widths[k];
-                            if (clipAddQuad(path, m, vx, vy, vw, vh,
-                                    cx0 + (lat - w) * cos0, 0.005f, -s0 + (lat - w) * sin0,
-                                    cx0 + (lat + w) * cos0, 0.005f, -s0 + (lat + w) * sin0,
-                                    cx1 + (lat + w) * cos1, 0.005f, -s1 + (lat + w) * sin1,
-                                    cx1 + (lat - w) * cos1, 0.005f, -s1 + (lat - w) * sin1)) {
-                                any = true;
+        // 1+2a. Fixed fallback road when Comma modelV2 is absent or blending out
+        if (fixedW > 0.01f) {
+            int roadC0 = scaleAlpha(lightTheme ? 0x16334155 : 0x10FFFFFF, fixedW);
+            int roadC1 = scaleAlpha(lightTheme ? 0x0B334155 : 0x07FFFFFF, fixedW);
+            fillRoadBand(c, m, vx, vy, vw, vh, curve, -48f, 44f, -8.8f, 8.8f, roadC0, 8f);
+            fillRoadBand(c, m, vx, vy, vw, vh, curve, 44f, 118f, -8.8f, 8.8f, roadC1, 14f);
+
+            int[][] lineRgbA = lightTheme
+                    ? new int[][]{{148, 156, 170, 128}, {100, 110, 128, 155}, {68, 78, 96, 220}}
+                    : new int[][]{{160, 164, 172, 120}, {230, 232, 236, 150}, {245, 245, 247, 232}};
+            float[] lats = {8.75f, 5.25f, 1.75f};
+            float[] widths = {0.06f, 0.06f, 0.075f};
+            float[] fixedFade = {1.0f, 0.52f, 0.18f};
+            float[][] fixedBands = {{-48f, 44f}, {44f, 86f}, {86f, 128f}};
+
+            for (int k = 0; k < 3; k++) {
+                int baseRgb = (lineRgbA[k][0] << 16) | (lineRgbA[k][1] << 8) | lineRgbA[k][2];
+                int baseA = Math.round(lineRgbA[k][3] * fixedW);
+                if (baseA <= 1) continue;
+                boolean dashed = (k == 1);
+                for (int b = 0; b < 3; b++) {
+                    int col = (Math.round(baseA * fixedFade[b]) << 24) | baseRgb;
+                    path.reset();
+                    boolean any = false;
+                    if (!dashed) {
+                        for (int i = 0; i < ROAD_3D_S.length - 1; i++) {
+                            float s0 = Math.max(fixedBands[b][0], ROAD_3D_S[i]);
+                            float s1 = Math.min(fixedBands[b][1], ROAD_3D_S[i + 1]);
+                            if (s1 <= s0 + 0.01f) continue;
+                            float cx0 = 0.5f * curve * s0 * s0, cx1 = 0.5f * curve * s1 * s1;
+                            float cos0 = (float) Math.cos(curve * s0), sin0 = (float) Math.sin(curve * s0);
+                            float cos1 = (float) Math.cos(curve * s1), sin1 = (float) Math.sin(curve * s1);
+                            for (int side = -1; side <= 1; side += 2) {
+                                float lat = side * lats[k], w = widths[k];
+                                if (clipAddQuad(path, m, vx, vy, vw, vh,
+                                        cx0 + (lat - w) * cos0, 0.005f, -s0 + (lat - w) * sin0,
+                                        cx0 + (lat + w) * cos0, 0.005f, -s0 + (lat + w) * sin0,
+                                        cx1 + (lat + w) * cos1, 0.005f, -s1 + (lat + w) * sin1,
+                                        cx1 + (lat - w) * cos1, 0.005f, -s1 + (lat - w) * sin1)) {
+                                    any = true;
+                                }
+                            }
+                        }
+                    } else {
+                        float dashLen = 3.5f, period = 7.0f;
+                        float shift = phase % period;
+                        float sStart = (float) Math.floor((fixedBands[b][0] + shift) / period) * period - shift;
+                        for (float ds = sStart; ds < fixedBands[b][1]; ds += period) {
+                            float s0 = Math.max(fixedBands[b][0], ds);
+                            float s1 = Math.min(fixedBands[b][1], ds + dashLen);
+                            if (s1 <= s0 + 0.05f) continue;
+                            float cx0 = 0.5f * curve * s0 * s0, cx1 = 0.5f * curve * s1 * s1;
+                            float cos0 = (float) Math.cos(curve * s0), sin0 = (float) Math.sin(curve * s0);
+                            float cos1 = (float) Math.cos(curve * s1), sin1 = (float) Math.sin(curve * s1);
+                            for (int side = -1; side <= 1; side += 2) {
+                                float lat = side * lats[k], w = widths[k];
+                                if (clipAddQuad(path, m, vx, vy, vw, vh,
+                                        cx0 + (lat - w) * cos0, 0.006f, -s0 + (lat - w) * sin0,
+                                        cx0 + (lat + w) * cos0, 0.006f, -s0 + (lat + w) * sin0,
+                                        cx1 + (lat + w) * cos1, 0.006f, -s1 + (lat + w) * sin1,
+                                        cx1 + (lat - w) * cos1, 0.006f, -s1 + (lat - w) * sin1)) {
+                                    any = true;
+                                }
                             }
                         }
                     }
-                } else {
-                    float dashLen = 3.5f, period = 7.0f;
-                    float shift = phase % period;
-                    float sStart = (float) Math.floor((bands[b][0] + shift) / period) * period - shift;
-                    for (float ds = sStart; ds < bands[b][1]; ds += period) {
-                        float s0 = Math.max(bands[b][0], ds);
-                        float s1 = Math.min(bands[b][1], ds + dashLen);
-                        if (s1 <= s0 + 0.05f) continue;
-                        float cx0 = 0.5f * curve * s0 * s0, cx1 = 0.5f * curve * s1 * s1;
-                        float cos0 = (float) Math.cos(curve * s0), sin0 = (float) Math.sin(curve * s0);
-                        float cos1 = (float) Math.cos(curve * s1), sin1 = (float) Math.sin(curve * s1);
-                        for (int side = -1; side <= 1; side += 2) {
-                            float lat = side * lats[k], w = widths[k];
-                            if (clipAddQuad(path, m, vx, vy, vw, vh,
-                                    cx0 + (lat - w) * cos0, 0.006f, -s0 + (lat - w) * sin0,
-                                    cx0 + (lat + w) * cos0, 0.006f, -s0 + (lat + w) * sin0,
-                                    cx1 + (lat + w) * cos1, 0.006f, -s1 + (lat + w) * sin1,
-                                    cx1 + (lat - w) * cos1, 0.006f, -s1 + (lat - w) * sin1)) {
-                                any = true;
-                            }
-                        }
+                    if (any) {
+                        pFill.setShader(null);
+                        pFill.setColor(col);
+                        c.drawPath(path, pFill);
                     }
                 }
-                if (any) {
-                    pFill.setShader(null);
-                    pFill.setColor(col);
-                    c.drawPath(path, pFill);
-                }
+            }
+        }
+
+        // 1+2b. Live Comma modelV2 asphalt, 4 lane lines (outerLeft/egoLeft/egoRight/outerRight), and 2 roadEdges
+        if (dynW > 0.01f) {
+            int roadC0 = scaleAlpha(lightTheme ? 0x16334155 : 0x10FFFFFF, dynW);
+            int roadC1 = scaleAlpha(lightTheme ? 0x0B334155 : 0x07FFFFFF, dynW);
+            fillDynamicRoadBand(c, m, vx, vy, vw, vh, curve, -48f, 44f, roadC0, 8f);
+            fillDynamicRoadBand(c, m, vx, vy, vw, vh, curve, 44f, 108f, roadC1, 14f);
+
+            int egoRgb = lightTheme ? 0x444E60 : 0xF5F5F7;
+            int outerRgb = lightTheme ? 0x646E80 : 0xE6E8EC;
+            for (int li = 0; li < ModelRoadGeometry.NUM_LANES; li++) {
+                float probVis = smoothRange01(0.18f, 0.72f, smoothLaneProb[li]) * dynW;
+                if (probVis <= 0.02f) continue;
+                boolean inner = (li == 1 || li == 2);
+                int baseRgb = inner ? egoRgb : outerRgb;
+                int maxA = inner ? (lightTheme ? 220 : 232) : (lightTheme ? 155 : 165);
+                float hw = inner ? 0.078f : 0.062f;
+                drawDynamicLine3d(c, m, vx, vy, vw, vh, curve, smoothLaneY[li], hw, !inner,
+                        inner ? 0.005f : 0.006f, baseRgb, Math.round(maxA * probVis), bandFade, bands);
+            }
+
+            int edgeRgb = lightTheme ? 0xDC2626 : 0xEE4B4B;
+            for (int ei = 0; ei < ModelRoadGeometry.NUM_EDGES; ei++) {
+                float eVis = smoothRange01(0.12f, 0.65f, smoothEdgeConf[ei]) * dynW;
+                if (eVis <= 0.02f) continue;
+                // Subtle boundary glow + crisp coral-red road edge line
+                drawDynamicLine3d(c, m, vx, vy, vw, vh, curve, smoothEdgeY[ei], 0.20f, false,
+                        0.004f, edgeRgb, Math.round((lightTheme ? 32f : 42f) * eVis), bandFade, bands);
+                drawDynamicLine3d(c, m, vx, vy, vw, vh, curve, smoothEdgeY[ei], 0.095f, false,
+                        0.007f, edgeRgb, Math.round((lightTheme ? 185f : 215f) * eVis), bandFade, bands);
             }
         }
 
@@ -1956,8 +2217,9 @@ public final class HudRenderer {
             TrafficTracker.Track trk = visTracks[i];
             float d = trk.d, y = trk.y;
             float sv = 2.2f + (d >= 0f ? (d <= 30f ? d : 30f + (d - 30f) * 0.7f) : d);
-            float th = curve * sv;
-            float wx = 0.5f * curve * sv * sv + y * (float) Math.cos(th);
+            float th = dynPathYawRad(sv, curve);
+            float cxRef = dynPathCenterX(sv, curve);
+            float wx = cxRef + y * (float) Math.cos(th);
             float wz = -sv + y * (float) Math.sin(th);
             float cw = m[3]*wx + m[7]*0f + m[11]*wz + m[15];
             if (cw < 1.2f) continue;
@@ -1968,8 +2230,9 @@ public final class HudRenderer {
             cnt++;
         }
         if (hasLead) {
-            float sv = leadS, y = smoothLeadY, th = curve * sv;
-            float wx = 0.5f * curve * sv * sv + y * (float) Math.cos(th);
+            float sv = leadS, y = smoothLeadY, th = dynPathYawRad(sv, curve);
+            float cxRef = dynPathCenterX(sv, curve);
+            float wx = cxRef + y * (float) Math.cos(th);
             float wz = -sv + y * (float) Math.sin(th);
             float cw = m[3]*wx + m[7]*0f + m[11]*wz + m[15];
             if (cw >= 1.2f) {
@@ -2197,35 +2460,107 @@ public final class HudRenderer {
                     roadCols, new float[]{0f, 0.35f, 1f}, Shader.TileMode.CLAMP);
         }
 
-        path.reset();
-        for (int i = 0; i < xs.length; i++) {
-            if (i == 0) path.moveTo(camU(xs[i], -9f), camV(xs[i]));
-            else path.lineTo(camU(xs[i], -9f), camV(xs[i]));
-        }
-        for (int i = xs.length - 1; i >= 0; i--) path.lineTo(camU(xs[i], 9f), camV(xs[i]));
-        path.close();
-        pFill.setShader(roadShader);
-        c.drawPath(path, pFill);
-
-        float[][] styles = {{9.0f, 0.06f, 0f}, {5.4f, 0.055f, 1f}, {1.8f, 0.07f, 0f}};
-        for (int k = 0; k < 3; k++) {
+        float dynW = modelSmoothInit ? modelRoadBlend : 0f;
+        float fixedW = 1f - dynW;
+        if (fixedW > 0.01f) {
             path.reset();
-            boolean dashed = styles[k][2] > 0f;
-            for (int side = -1; side <= 1; side += 2) {
-                float lat = side * styles[k][0], w = styles[k][1];
+            for (int i = 0; i < xs.length; i++) {
+                if (i == 0) path.moveTo(camU(xs[i], -9f), camV(xs[i]));
+                else path.lineTo(camU(xs[i], -9f), camV(xs[i]));
+            }
+            for (int i = xs.length - 1; i >= 0; i--) path.lineTo(camU(xs[i], 9f), camV(xs[i]));
+            path.close();
+            pFill.setAlpha(Math.round(255f * fixedW));
+            pFill.setShader(roadShader);
+            c.drawPath(path, pFill);
+            pFill.setAlpha(255);
+
+            float[][] styles = {{9.0f, 0.06f, 0f}, {5.4f, 0.055f, 1f}, {1.8f, 0.07f, 0f}};
+            for (int k = 0; k < 3; k++) {
+                path.reset();
+                boolean dashed = styles[k][2] > 0f;
+                for (int side = -1; side <= 1; side += 2) {
+                    float lat = side * styles[k][0], w = styles[k][1];
+                    for (int i = 0; i < xs.length - 1; i++) {
+                        float x0 = xs[i], x1 = xs[i + 1];
+                        if (dashed && (((int) Math.floor((x0 + phase) / 3.5f)) & 1) != 0) continue;
+                        float v0 = camV(x0), v1 = camV(x1);
+                        path.moveTo(camU(x0, lat - w), v0);
+                        path.lineTo(camU(x0, lat + w), v0);
+                        path.lineTo(camU(x1, lat + w), v1);
+                        path.lineTo(camU(x1, lat - w), v1);
+                        path.close();
+                    }
+                }
+                pFill.setAlpha(Math.round(255f * fixedW));
+                pFill.setShader(lineShaders[k]);
+                c.drawPath(path, pFill);
+                pFill.setAlpha(255);
+            }
+        }
+        if (dynW > 0.01f) {
+            path.reset();
+            for (int i = 0; i < xs.length; i++) {
+                float x = xs[i];
+                float ly = camChaseSlope * (x - camBendPivot) + dynAsphaltBoundY(x - camBendPivot, curve, false);
+                if (i == 0) path.moveTo(camU0 + camKx * (ly / x), camV(x));
+                else path.lineTo(camU0 + camKx * (ly / x), camV(x));
+            }
+            for (int i = xs.length - 1; i >= 0; i--) {
+                float x = xs[i];
+                float ry = camChaseSlope * (x - camBendPivot) + dynAsphaltBoundY(x - camBendPivot, curve, true);
+                path.lineTo(camU0 + camKx * (ry / x), camV(x));
+            }
+            path.close();
+            pFill.setAlpha(Math.round(255f * dynW));
+            pFill.setShader(roadShader);
+            c.drawPath(path, pFill);
+            pFill.setAlpha(255);
+
+            for (int li = 0; li < ModelRoadGeometry.NUM_LANES; li++) {
+                float vis = smoothRange01(0.18f, 0.72f, smoothLaneProb[li]) * dynW;
+                if (vis <= 0.02f) continue;
+                boolean inner = (li == 1 || li == 2);
+                float w = inner ? 0.075f : 0.058f;
+                path.reset();
                 for (int i = 0; i < xs.length - 1; i++) {
                     float x0 = xs[i], x1 = xs[i + 1];
-                    if (dashed && (((int) Math.floor((x0 + phase) / 3.5f)) & 1) != 0) continue;
+                    if (!inner && (((int) Math.floor((x0 + phase) / 3.5f)) & 1) != 0) continue;
+                    float y0 = camChaseSlope * (x0 - camBendPivot) + ModelRoadGeometry.evalY(smoothLaneY[li], x0 - camBendPivot, curve);
+                    float y1 = camChaseSlope * (x1 - camBendPivot) + ModelRoadGeometry.evalY(smoothLaneY[li], x1 - camBendPivot, curve);
                     float v0 = camV(x0), v1 = camV(x1);
-                    path.moveTo(camU(x0, lat - w), v0);
-                    path.lineTo(camU(x0, lat + w), v0);
-                    path.lineTo(camU(x1, lat + w), v1);
-                    path.lineTo(camU(x1, lat - w), v1);
+                    path.moveTo(camU0 + camKx * ((y0 - w) / x0), v0);
+                    path.lineTo(camU0 + camKx * ((y0 + w) / x0), v0);
+                    path.lineTo(camU0 + camKx * ((y1 + w) / x1), v1);
+                    path.lineTo(camU0 + camKx * ((y1 - w) / x1), v1);
                     path.close();
                 }
+                pFill.setAlpha(Math.round(255f * vis));
+                pFill.setShader(lineShaders[inner ? 2 : 1]);
+                c.drawPath(path, pFill);
+                pFill.setAlpha(255);
             }
-            pFill.setShader(lineShaders[k]);
-            c.drawPath(path, pFill);
+            pFill.setShader(null);
+            int edgeCol = withAlpha(lightTheme ? 0xDC2626 : 0xEE4B4B, 1f);
+            for (int ei = 0; ei < ModelRoadGeometry.NUM_EDGES; ei++) {
+                float eVis = smoothRange01(0.12f, 0.65f, smoothEdgeConf[ei]) * dynW;
+                if (eVis <= 0.02f) continue;
+                float w = 0.085f;
+                path.reset();
+                for (int i = 0; i < xs.length - 1; i++) {
+                    float x0 = xs[i], x1 = xs[i + 1];
+                    float y0 = camChaseSlope * (x0 - camBendPivot) + ModelRoadGeometry.evalY(smoothEdgeY[ei], x0 - camBendPivot, curve);
+                    float y1 = camChaseSlope * (x1 - camBendPivot) + ModelRoadGeometry.evalY(smoothEdgeY[ei], x1 - camBendPivot, curve);
+                    float v0 = camV(x0), v1 = camV(x1);
+                    path.moveTo(camU0 + camKx * ((y0 - w) / x0), v0);
+                    path.lineTo(camU0 + camKx * ((y0 + w) / x0), v0);
+                    path.lineTo(camU0 + camKx * ((y1 + w) / x1), v1);
+                    path.lineTo(camU0 + camKx * ((y1 - w) / x1), v1);
+                    path.close();
+                }
+                pFill.setColor(withAlpha(edgeCol, (lightTheme ? 0.72f : 0.84f) * eVis));
+                c.drawPath(path, pFill);
+            }
         }
         pFill.setShader(null);
 
