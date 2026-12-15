@@ -111,6 +111,192 @@ public class TurzxMonitorMain {
     public static final int CARROT_UDP_PORT_BROADCAST = 7706;
     public static final int CARROT_WS_PORT = 7000;
 
+    static volatile InetAddress lastHudClientAddr = null;
+    static volatile long lastHudClientMs = 0L;
+
+    static void noteHudClient(InetAddress addr, long nowMs) {
+        if (addr != null && !addr.isLoopbackAddress() && !addr.isAnyLocalAddress()) {
+            lastHudClientAddr = addr;
+            lastHudClientMs = nowMs;
+        }
+    }
+
+    /** Extracts 16-band digital audio FFT spectrum from Gen5W AudioFlinger via android.media.audiofx.Visualizer. */
+    public static final class AudioSpectrumProbe {
+        public static final int BAND_COUNT = 16;
+        private static final int[] LOG_BIN_EDGES_128 = {
+                1, 2, 3, 4, 5, 6, 8, 10, 13, 16, 20, 25, 31, 39, 49, 63, 128
+        };
+        private static final Object LOCK = new Object();
+        private static final byte[] CUR_BANDS = new byte[BAND_COUNT];
+        private static volatile boolean liveSignal = false;
+        private static volatile long lastLiveMs = 0L;
+        private static volatile boolean started = false;
+
+        /** Groups Visualizer.getFft() packed complex bins into 16 perceptual uint8 bands [0..255]. */
+        public static boolean computeFftBands16(byte[] fft, byte[] out16) {
+            if (fft == null || fft.length < 32 || out16 == null || out16.length < BAND_COUNT) return false;
+            int half = fft.length / 2;
+            int maxBand = 0;
+            double scaleDenom = Math.log1p(128.0 * 0.42);
+            for (int b = 0; b < BAND_COUNT; b++) {
+                int k0 = (LOG_BIN_EDGES_128[b] * half) / 128;
+                int k1 = (LOG_BIN_EDGES_128[b + 1] * half) / 128;
+                if (k0 < 1) k0 = 1;
+                if (k1 <= k0) k1 = k0 + 1;
+                if (k1 > half) k1 = half;
+                double sumSq = 0.0;
+                double peak = 0.0;
+                int cnt = 0;
+                for (int k = k0; k < k1 && (k * 2 + 1) < fft.length; k++) {
+                    double re = fft[k * 2];
+                    double im = fft[k * 2 + 1];
+                    double magSq = re * re + im * im;
+                    sumSq += magSq;
+                    double mag = Math.sqrt(magSq);
+                    if (mag > peak) peak = mag;
+                    cnt++;
+                }
+                double rms = cnt > 0 ? Math.sqrt(sumSq / cnt) : 0.0;
+                double eff = Math.max(rms, peak * 0.72);
+                double norm = Math.log1p(eff * 0.42) / scaleDenom;
+                double tilt = 0.88 + 0.30 * (b / (double) (BAND_COUNT - 1));
+                int v = (int) Math.round(Math.max(0.0, Math.min(1.0, norm * tilt)) * 255.0);
+                out16[b] = (byte) (v & 0xFF);
+                if (v > maxBand) maxBand = v;
+            }
+            return maxBand >= 6;
+        }
+
+        /** Builds compact 24-byte "HKEQ" UDP spectrum packet. */
+        public static byte[] buildUdpPacket(byte[] bands16, boolean live, boolean mediaPlaying, int seq) {
+            byte[] pkt = new byte[8 + BAND_COUNT];
+            pkt[0] = 'H'; pkt[1] = 'K'; pkt[2] = 'E'; pkt[3] = 'Q';
+            pkt[4] = (byte) ((live ? 1 : 0) | (mediaPlaying ? 2 : 0));
+            pkt[5] = (byte) BAND_COUNT;
+            pkt[6] = (byte) (seq & 0xFF);
+            pkt[7] = (byte) ((seq >> 8) & 0xFF);
+            if (bands16 != null) {
+                int n = Math.min(BAND_COUNT, bands16.length);
+                System.arraycopy(bands16, 0, pkt, 8, n);
+            }
+            return pkt;
+        }
+
+        public static void copyBands(byte[] dst16) {
+            if (dst16 == null || dst16.length < BAND_COUNT) return;
+            synchronized (LOCK) {
+                System.arraycopy(CUR_BANDS, 0, dst16, 0, BAND_COUNT);
+            }
+        }
+
+        public static boolean isLive(long nowMs) {
+            return liveSignal && lastLiveMs > 0L && (nowMs - lastLiveMs) <= 1500L;
+        }
+
+        public static synchronized void start() {
+            if (started) return;
+            started = true;
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    runLoop();
+                }
+            }, "Turzx-AudioFFT");
+            t.setDaemon(true);
+            t.start();
+        }
+
+        private static void releaseVis(Object vis, Method mSetEnabled, Method mRelease) {
+            if (vis == null) return;
+            try { if (mSetEnabled != null) mSetEnabled.invoke(vis, Boolean.FALSE); } catch (Throwable ignored) {}
+            try { if (mRelease != null) mRelease.invoke(vis); } catch (Throwable ignored) {}
+        }
+
+        private static void runLoop() {
+            Object vis = null;
+            Method mSetEnabled = null, mGetFft = null, mRelease = null;
+            byte[] rawFft = null;
+            byte[] tmpBands = new byte[BAND_COUNT];
+            DatagramSocket udpSock = null;
+            int seq = 0;
+            try { udpSock = new DatagramSocket(); } catch (Throwable ignored) {}
+
+            while (true) {
+                long now = System.currentTimeMillis();
+                TelemetrySnapshot snap = TelemetryCollector.getLatestSnapshot();
+                boolean playing = snap != null && snap.mediaPlaying;
+                boolean hudActive = lastHudClientAddr != null && (now - lastHudClientMs) < 15000L;
+                if (!playing && !hudActive) {
+                    if (vis != null) {
+                        releaseVis(vis, mSetEnabled, mRelease);
+                        vis = null;
+                    }
+                    synchronized (LOCK) {
+                        java.util.Arrays.fill(CUR_BANDS, (byte) 0);
+                        liveSignal = false;
+                    }
+                    try { Thread.sleep(250L); } catch (InterruptedException ignored) {}
+                    continue;
+                }
+
+                try {
+                    if (vis == null) {
+                        Class<?> visCls = Class.forName("android.media.audiofx.Visualizer");
+                        int[] range = (int[]) visCls.getMethod("getCaptureSizeRange").invoke(null);
+                        int capSize = 256;
+                        if (range != null && range.length >= 2) {
+                            capSize = Math.max(range[0], Math.min(range[1], 256));
+                        }
+                        vis = visCls.getConstructor(int.class).newInstance(Integer.valueOf(0));
+                        mSetEnabled = visCls.getMethod("setEnabled", boolean.class);
+                        mGetFft = visCls.getMethod("getFft", byte[].class);
+                        mRelease = visCls.getMethod("release");
+                        try { visCls.getMethod("setCaptureSize", int.class).invoke(vis, Integer.valueOf(capSize)); } catch (Throwable ignored) {}
+                        try { visCls.getMethod("setScalingMode", int.class).invoke(vis, Integer.valueOf(1)); } catch (Throwable ignored) {}
+                        mSetEnabled.invoke(vis, Boolean.TRUE);
+                        rawFft = new byte[capSize];
+                        DebugManager.logEvent("AUDIO", "Visualizer FFT started (cap=" + capSize + ")");
+                    }
+
+                    int rc = ((Integer) mGetFft.invoke(vis, rawFft)).intValue();
+                    boolean gotLive = false;
+                    if (rc == 0) {
+                        gotLive = computeFftBands16(rawFft, tmpBands);
+                    } else {
+                        java.util.Arrays.fill(tmpBands, (byte) 0);
+                    }
+                    synchronized (LOCK) {
+                        System.arraycopy(tmpBands, 0, CUR_BANDS, 0, BAND_COUNT);
+                        if (gotLive) {
+                            liveSignal = true;
+                            lastLiveMs = now;
+                        } else if ((now - lastLiveMs) > 800L) {
+                            liveSignal = false;
+                        }
+                    }
+
+                    InetAddress dst = lastHudClientAddr;
+                    if (udpSock != null && dst != null && (now - lastHudClientMs) < 15000L) {
+                        seq = (seq + 1) & 0xFFFF;
+                        byte[] pkt = buildUdpPacket(tmpBands, isLive(now), playing, seq);
+                        udpSock.send(new DatagramPacket(pkt, pkt.length, dst, HUB_DISCOVERY_PORT));
+                    }
+                    Thread.sleep(40L);
+                } catch (Throwable t) {
+                    releaseVis(vis, mSetEnabled, mRelease);
+                    vis = null;
+                    synchronized (LOCK) {
+                        java.util.Arrays.fill(CUR_BANDS, (byte) 0);
+                        liveSignal = false;
+                    }
+                    DebugManager.logEvent("AUDIO", "Visualizer unavailable/backoff: " + t.getClass().getSimpleName());
+                    try { Thread.sleep(5000L); } catch (InterruptedException ignored) {}
+                }
+            }
+        }
+    }
+
     // TURZX USB secondary monitor constants (9.2" 0x0092 1920x462, 8.8" 0x0088 1920x480, 12.3" 0x0123 1920x720)
     public static final int TURZX_USB_VID = 0x1CBE;
     public static final int TURZX_USB_PID_92 = 0x0092;
@@ -9881,6 +10067,8 @@ public class TurzxMonitorMain {
             }, "Turzx-HubBeacon");
             tBeacon.setDaemon(true);
             tBeacon.start();
+
+            AudioSpectrumProbe.start();
         }
 
         private static void pollStickyMediaIntentLocked(String action) {
@@ -10193,6 +10381,7 @@ public class TurzxMonitorMain {
 
                         OutputStream os = client.getOutputStream();
                         if (path.startsWith("/status.json")) {
+                            noteHudClient(client.getInetAddress(), System.currentTimeMillis());
                             byte[] body = formatTelemetryJson(getLatestSnapshot()).getBytes(UTF8);
                             writeHttpResponse(os, "200 OK", "application/json; charset=utf-8", body);
                         } else if (path.startsWith("/frame.jpg")) {
@@ -10284,6 +10473,7 @@ public class TurzxMonitorMain {
                             sock.receive(pkt);
                             String msg = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), UTF8).trim();
                             if (msg.contains("DISCOVER_HKG_HUD")) {
+                                noteHudClient(pkt.getAddress(), now);
                                 byte[] reply = formatHubBeaconJson(getLatestSnapshot()).getBytes(UTF8);
                                 sock.send(new DatagramPacket(reply, reply.length, pkt.getAddress(), pkt.getPort()));
                             }
@@ -16507,6 +16697,15 @@ public class TurzxMonitorMain {
         sb.append(",\"trackKey\":\"").append(escapeJson(ev.albumArtTrackKey)).append("\"");
         sb.append(",\"albumArtSource\":\"").append(escapeJson(ev.albumArtSource)).append("\"");
         sb.append(",\"albumArtSeq\":").append(ev.albumArtSeq);
+        byte[] eqBands = new byte[AudioSpectrumProbe.BAND_COUNT];
+        AudioSpectrumProbe.copyBands(eqBands);
+        sb.append(",\"fftLive\":").append(AudioSpectrumProbe.isLive(nowMs));
+        sb.append(",\"fft\":[");
+        for (int bi = 0; bi < AudioSpectrumProbe.BAND_COUNT; bi++) {
+            if (bi > 0) sb.append(",");
+            sb.append(eqBands[bi] & 0xFF);
+        }
+        sb.append("]");
         sb.append("}");
         boolean pdwActive = ev.pdwOption > 0 || ev.pdwFl > 0 || ev.pdwFc > 0 || ev.pdwFr > 0
                 || ev.pdwRl > 0 || ev.pdwRc > 0 || ev.pdwRr > 0 || ev.rccaLeft || ev.rccaRight;
@@ -20633,6 +20832,27 @@ public class TurzxMonitorMain {
         nowTestMs = System.currentTimeMillis();
         assertTrue(cSnap.resolveTrafficLightState(nowTestMs) == TelemetrySnapshot.TL_LEFT, "CVS1 carrotMan trafficState=3 resolves TL_LEFT");
         assertTrue(cSnap.resolveTrafficLightState(nowTestMs + 4000L) == TelemetrySnapshot.TL_OFF, "stale trafficState expires to TL_OFF");
+
+        // 6) AudioSpectrumProbe 16-band FFT grouping & HKEQ packet builder
+        byte[] fftZero = new byte[256];
+        byte[] eqOut = new byte[AudioSpectrumProbe.BAND_COUNT];
+        assertTrue(!AudioSpectrumProbe.computeFftBands16(fftZero, eqOut) && (eqOut[0] & 0xFF) == 0,
+                "AudioSpectrumProbe zero FFT returns false");
+        byte[] fftBass = new byte[256];
+        fftBass[2] = 100; fftBass[3] = 80; // bin k=1 -> band 0
+        assertTrue(AudioSpectrumProbe.computeFftBands16(fftBass, eqOut)
+                && (eqOut[0] & 0xFF) > 150 && (eqOut[14] & 0xFF) == 0,
+                "AudioSpectrumProbe bass bin maps to low band 0");
+        byte[] fftTreble = new byte[256];
+        fftTreble[140] = 110; fftTreble[141] = 60; // bin k=70 -> treble band 15 [63..128)
+        assertTrue(AudioSpectrumProbe.computeFftBands16(fftTreble, eqOut)
+                && (eqOut[15] & 0xFF) > 150 && (eqOut[0] & 0xFF) == 0,
+                "AudioSpectrumProbe high bin maps to treble band 15");
+        byte[] eqPkt = AudioSpectrumProbe.buildUdpPacket(eqOut, true, true, 0x1234);
+        assertTrue(eqPkt.length == 24 && eqPkt[0] == 'H' && eqPkt[1] == 'K' && eqPkt[2] == 'E' && eqPkt[3] == 'Q'
+                && (eqPkt[4] & 0xFF) == 3 && (eqPkt[5] & 0xFF) == 16
+                && (eqPkt[6] & 0xFF) == 0x34 && (eqPkt[7] & 0xFF) == 0x12 && eqPkt[23] == eqOut[15],
+                "AudioSpectrumProbe HKEQ 24B UDP packet format");
 
         System.out.println("[TurzxMonitor] All TURZX DES-CBC USB + Chromium 1:1 HUD Assets + 4-Domain Telemetry + CVS1 + DATC + Media + GitHub OTA + DebugManager self-tests passed.");
     }
