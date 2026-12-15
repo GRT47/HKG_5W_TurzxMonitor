@@ -1,8 +1,8 @@
 {
   "package": "com.hkg.huddisplay",
-  "versionCode": 106,
-  "versionName": "1.0.6",
-  "apkUrl": "https://github.com/GRT47/HKG_5W_TurzxMonitor/releases/download/hud-v1.0.6/HkgHudDisplay.apk",
-  "sha256": "1f156ec7e7d7f877ab76e3f99f45270948532362d41f786f510aa5e26e9327c5",
-  "notes": "보더리스 애니메이션 테마 8종 추가, 앨범아트 테두리 그라데이션 제거 및 곡 전환 애니메이션, 콤마 신호등 감지 사인·정지 거리·도로 정지선 표시"
+  "versionCode": 107,
+  "versionName": "1.0.7",
+  "apkUrl": "https://github.com/GRT47/HKG_5W_TurzxMonitor/releases/download/hud-v1.0.7/HkgHudDisplay.apk",
+  "sha256": "05cc9fedfc2d5350fa2c58c3d53eceb742e30e7e3010e63196cfb8a7a4f269bb",
+  "notes": "실시간 오디오 FFT 기반 미디어 이퀄라이저 3종(스펙트럼 바·미러 파형·오라 링), 주행 화면 가상 교차로 ON/OFF 옵션, 가로 2분할 콕핏 설정 화면 개편"
 }
