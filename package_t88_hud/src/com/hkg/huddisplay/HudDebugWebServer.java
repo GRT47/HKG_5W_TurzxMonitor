@@ -29,7 +29,7 @@ public final class HudDebugWebServer {
     public static final int PORT = 8768;
 
     public interface Listener {
-        void onApplyAppConfig(String mode, Integer theme, Integer pt, Boolean car3d, Integer carColor, Boolean statusPill, Integer trafficMode);
+        void onApplyAppConfig(String mode, Integer theme, Integer hudStyle, Integer pt, Boolean car3d, Integer carColor, Boolean statusPill, Integer trafficMode);
         void onManualStateUpdated();
         void onCameraPreset(String preset, float yawDeg, float pitchDeg);
         JSONObject readAppConfigJson();
@@ -56,6 +56,7 @@ public final class HudDebugWebServer {
     private String roadScenario = "auto";
     private String intersectionScenario = "auto";
     private float intersectionDistM = 28.0f;
+    private String trafficLightScenario = "off";
     private boolean manualMode = false;
 
     private volatile boolean running = false;
@@ -268,6 +269,37 @@ public final class HudDebugWebServer {
                     s.ehMs = 0L;
                 }
             }
+            if ("red".equals(trafficLightScenario)) {
+                s.trafficState = HudState.TL_RED;
+                s.carrotManTrafficState = HudState.TL_OFF;
+                s.longXState = 2;
+                s.trafficStopDistM = 0f;
+                s.trafficLightMs = now;
+            } else if ("stop".equals(trafficLightScenario)) {
+                s.trafficState = HudState.TL_RED;
+                s.carrotManTrafficState = HudState.TL_OFF;
+                s.longXState = HudState.XSTATE_E2E_STOP;
+                s.trafficStopDistM = 18.0f;
+                s.trafficLightMs = now;
+            } else if ("green".equals(trafficLightScenario)) {
+                s.trafficState = HudState.TL_GREEN;
+                s.carrotManTrafficState = HudState.TL_OFF;
+                s.longXState = 2;
+                s.trafficStopDistM = 0f;
+                s.trafficLightMs = now;
+            } else if ("left".equals(trafficLightScenario)) {
+                s.trafficState = HudState.TL_RED;
+                s.carrotManTrafficState = HudState.TL_LEFT;
+                s.longXState = 2;
+                s.trafficStopDistM = 0f;
+                s.trafficLightMs = now;
+            } else {
+                s.trafficState = HudState.TL_OFF;
+                s.carrotManTrafficState = HudState.TL_OFF;
+                s.longXState = 1;
+                s.trafficStopDistM = 0f;
+                s.trafficLightMs = 0L;
+            }
             return s;
         }
     }
@@ -410,6 +442,7 @@ public final class HudDebugWebServer {
     private void applyControlJson(JSONObject j) throws Exception {
         String mode = j.has("mode") ? j.optString("mode", null) : null;
         Integer theme = parseTheme(j);
+        Integer hudStyle = parseHudStyle(j);
         Integer pt = parsePt(j);
         Boolean car3d = j.has("car3d") ? Boolean.valueOf(j.optBoolean("car3d")) : null;
         Integer carColor = j.has("carColor") ? Integer.valueOf(j.optInt("carColor")) : null;
@@ -524,6 +557,13 @@ public final class HudDebugWebServer {
                 intersectionDistM = (float) Math.max(-15.0, Math.min(100.0, j.optDouble("intersectionDistM")));
                 simChanged = true;
             }
+            if (j.has("trafficLight")) {
+                String tl = j.optString("trafficLight", "off").toLowerCase(Locale.US);
+                if ("off".equals(tl) || "red".equals(tl) || "stop".equals(tl) || "green".equals(tl) || "left".equals(tl)) {
+                    trafficLightScenario = tl;
+                    simChanged = true;
+                }
+            }
 
             if (j.has("sdiType")) { manual.sdiType = j.optInt("sdiType"); simChanged = true; }
             if (j.has("sdiSpeedLimit")) { manual.sdiSpeedLimit = j.optInt("sdiSpeedLimit"); simChanged = true; }
@@ -559,6 +599,27 @@ public final class HudDebugWebServer {
             if (j.has("hvacHeat")) { manual.hvacHeat = j.optBoolean("hvacHeat"); simChanged = true; }
             if (j.has("hvacDrTempC")) { manual.hvacDrTempC = j.optDouble("hvacDrTempC"); simChanged = true; }
             if (j.has("hvacBlowerStep")) { manual.hvacBlowerStep = Math.max(0, Math.min(7, j.optInt("hvacBlowerStep"))); simChanged = true; }
+            if (j.optBoolean("nextTrack", false)) {
+                String[][] tracks = {
+                        {"Supernova", "aespa", "Armageddon", "178"},
+                        {"How Sweet", "NewJeans", "How Sweet", "219"},
+                        {"해야 (HEYA)", "IVE", "IVE SWITCH", "190"},
+                        {"Magnetic", "ILLIT", "SUPER REAL ME", "161"}
+                };
+                int idx = Math.max(0, manual.albumArtSeq) % tracks.length;
+                if (tracks[idx][0].equals(manual.mediaTitle)) {
+                    idx = (idx + 1) % tracks.length;
+                }
+                manual.mediaSource = "Bluetooth";
+                manual.mediaTitle = tracks[idx][0];
+                manual.mediaArtist = tracks[idx][1];
+                manual.mediaAlbum = tracks[idx][2];
+                manual.mediaDurSec = Integer.parseInt(tracks[idx][3]);
+                manual.mediaPosSec = 42;
+                manual.mediaPlaying = true;
+                manual.albumArtSeq++;
+                simChanged = true;
+            }
 
             if (mode == null && simChanged) {
                 mode = "manual";
@@ -569,8 +630,8 @@ public final class HudDebugWebServer {
         }
 
         if (listener != null) {
-            if (mode != null || theme != null || pt != null || car3d != null || carColor != null || statusPill != null || trafficMode != null) {
-                listener.onApplyAppConfig(mode, theme, pt, car3d, carColor, statusPill, trafficMode);
+            if (mode != null || theme != null || hudStyle != null || pt != null || car3d != null || carColor != null || statusPill != null || trafficMode != null) {
+                listener.onApplyAppConfig(mode, theme, hudStyle, pt, car3d, carColor, statusPill, trafficMode);
             }
             if (simChanged) {
                 listener.onManualStateUpdated();
@@ -582,7 +643,7 @@ public final class HudDebugWebServer {
         synchronized (lock) {
             if ("live".equals(name)) {
                 manualMode = false;
-                if (listener != null) listener.onApplyAppConfig("live", null, null, null, null, null, null);
+                if (listener != null) listener.onApplyAppConfig("live", null, null, null, null, null, null, null);
                 return;
             }
             manualMode = true;
@@ -693,7 +754,7 @@ public final class HudDebugWebServer {
                 wantTheme = Integer.valueOf(HudState.THEME_DARK);
             }
             if (listener != null) {
-                listener.onApplyAppConfig("manual", wantTheme, wantPt, null, null, null, null);
+                listener.onApplyAppConfig("manual", wantTheme, null, wantPt, null, null, null, null);
                 listener.onManualStateUpdated();
             }
         }
@@ -713,6 +774,11 @@ public final class HudDebugWebServer {
         if ("dark".equals(t)) return Integer.valueOf(HudState.THEME_DARK);
         if ("light".equals(t)) return Integer.valueOf(HudState.THEME_LIGHT);
         return Integer.valueOf(HudState.THEME_AUTO);
+    }
+
+    private static Integer parseHudStyle(JSONObject j) {
+        if (!j.has("hudStyle")) return null;
+        return Integer.valueOf(HudState.parseHudStyle(j.optString("hudStyle", "classic")));
     }
 
     private static Integer parsePt(JSONObject j) {
@@ -761,6 +827,7 @@ public final class HudDebugWebServer {
             sim.put("roadScenario", roadScenario);
             sim.put("intersectionScenario", intersectionScenario);
             sim.put("intersectionDistM", intersectionDistM);
+            sim.put("trafficLight", trafficLightScenario);
 
             sim.put("headLamp", manual.headLamp);
             sim.put("brakeLamp", manual.brakeLamp);

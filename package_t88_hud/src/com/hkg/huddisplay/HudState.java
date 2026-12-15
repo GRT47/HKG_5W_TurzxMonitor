@@ -19,6 +19,65 @@ public final class HudState {
     public static final int THEME_DARK = 1;
     public static final int THEME_LIGHT = 2;
 
+    public static final int STYLE_CLASSIC = 0;
+    public static final int STYLE_OBSIDIAN = 1;
+    public static final int STYLE_TAYCAN = 2;
+    public static final int STYLE_AURORA = 3;
+    public static final int STYLE_OLED_GOLD = 4;
+    public static final int STYLE_N_PIXEL = 5;
+    public static final int STYLE_AVIATION = 6;
+    public static final int STYLE_RETRO_VFD = 7;
+    public static final int STYLE_CHRONO = 8;
+    public static final int STYLE_COUNT = 9;
+
+    public static int clampHudStyle(int style) {
+        return (style < 0 || style >= STYLE_COUNT) ? STYLE_CLASSIC : style;
+    }
+
+    public static int parseHudStyle(String raw) {
+        if (raw == null) return STYLE_CLASSIC;
+        String s = raw.trim().toLowerCase(Locale.US);
+        switch (s) {
+            case "1": case "obsidian": case "a": return STYLE_OBSIDIAN;
+            case "2": case "taycan": case "b": return STYLE_TAYCAN;
+            case "3": case "aurora": case "c": return STYLE_AURORA;
+            case "4": case "oled_gold": case "oled": case "d": return STYLE_OLED_GOLD;
+            case "5": case "n_pixel": case "npixel": case "e": return STYLE_N_PIXEL;
+            case "6": case "aviation": case "f": return STYLE_AVIATION;
+            case "7": case "retro_vfd": case "vfd": case "g": return STYLE_RETRO_VFD;
+            case "8": case "chrono": case "h": return STYLE_CHRONO;
+            default: return STYLE_CLASSIC;
+        }
+    }
+
+    public static String hudStyleKey(int style) {
+        switch (clampHudStyle(style)) {
+            case STYLE_OBSIDIAN: return "obsidian";
+            case STYLE_TAYCAN: return "taycan";
+            case STYLE_AURORA: return "aurora";
+            case STYLE_OLED_GOLD: return "oled_gold";
+            case STYLE_N_PIXEL: return "n_pixel";
+            case STYLE_AVIATION: return "aviation";
+            case STYLE_RETRO_VFD: return "retro_vfd";
+            case STYLE_CHRONO: return "chrono";
+            default: return "classic";
+        }
+    }
+
+    public static String hudStyleLabel(int style) {
+        switch (clampHudStyle(style)) {
+            case STYLE_OBSIDIAN: return "A · 옵시디언 카퍼 (경계없음)";
+            case STYLE_TAYCAN: return "B · 타이칸 콕핏 (경계없음)";
+            case STYLE_AURORA: return "C · 오로라 미니멀 (경계없음)";
+            case STYLE_OLED_GOLD: return "D · 퓨어 OLED 골드 (경계없음)";
+            case STYLE_N_PIXEL: return "E · 현대 N 픽셀 (경계없음)";
+            case STYLE_AVIATION: return "F · 에비에이션 HUD (경계없음)";
+            case STYLE_RETRO_VFD: return "G · 80s 레트로 VFD (경계없음)";
+            case STYLE_CHRONO: return "H · 플래티넘 크로노 (경계없음)";
+            default: return "기본 · 테슬라 3카드";
+        }
+    }
+
     public static final int TRAFFIC_CLEAN = 0;
     public static final int TRAFFIC_WIDE = 1;
 
@@ -169,6 +228,19 @@ public final class HudState {
     public int sdiSpeedLimit = 0;
     public int sdiDistM = 0;
     public int tbtDistM = 0;
+
+    public static final int TL_OFF = 0;
+    public static final int TL_RED = 1;
+    public static final int TL_GREEN = 2;
+    public static final int TL_LEFT = 3;
+    public static final int XSTATE_E2E_STOP = 3;
+    public static final int XSTATE_E2E_STOPPED = 5;
+    public static final int XSTATE_E2E_STOP_PREPARE = 6;
+    public int trafficState = TL_OFF;
+    public int carrotManTrafficState = TL_OFF;
+    public int longXState = -1;
+    public float trafficStopDistM = 0f;
+    public long trafficLightMs = 0L;
     public int tbtDistNextM = 0;
     public int tbtTurnType = -1;
     public int tbtTurnInfo = -1;
@@ -330,7 +402,29 @@ public final class HudState {
         c.tbtTurnInfoMs = tbtTurnInfoMs;
         c.tbtAtcType = tbtAtcType;
         c.tbtRoad = tbtRoad;
+        c.trafficState = trafficState;
+        c.carrotManTrafficState = carrotManTrafficState;
+        c.longXState = longXState;
+        c.trafficStopDistM = trafficStopDistM;
+        c.trafficLightMs = trafficLightMs;
         return c;
+    }
+
+    public int resolveTrafficLightState(long nowMs) {
+        if ((!commaConnected && !commaDirectConnected) || trafficLightMs <= 0L || (nowMs - trafficLightMs) > 2500L) {
+            return TL_OFF;
+        }
+        if (carrotManTrafficState == TL_LEFT) return TL_LEFT;
+        if (trafficState == TL_RED || trafficState == TL_GREEN) return trafficState;
+        if (carrotManTrafficState == TL_RED || carrotManTrafficState == TL_GREEN) return carrotManTrafficState;
+        return TL_OFF;
+    }
+
+    public boolean isTrafficStopping(long nowMs) {
+        return resolveTrafficLightState(nowMs) == TL_RED
+                && (longXState == XSTATE_E2E_STOP
+                || longXState == XSTATE_E2E_STOPPED
+                || longXState == XSTATE_E2E_STOP_PREPARE);
     }
 
     public boolean isIceMode(int ptPref) {
@@ -593,6 +687,17 @@ public final class HudState {
                 rightBlinker = carrot.optBoolean("rightBlinker", false);
                 leftBlindspot = carrot.optBoolean("leftBlindspot", false);
                 rightBlindspot = carrot.optBoolean("rightBlindspot", false);
+                int tf = carrot.optInt("trafficState", trafficState);
+                if (tf >= TL_OFF && tf <= TL_LEFT) {
+                    trafficState = tf;
+                    if (commaConnected) trafficLightMs = nowMs;
+                }
+                if (carrot.has("longXState")) {
+                    longXState = carrot.optInt("longXState", longXState);
+                }
+                if (carrot.has("trafficStopDistM")) {
+                    trafficStopDistM = (float) carrot.optDouble("trafficStopDistM", trafficStopDistM);
+                }
 
                 JSONArray trArr = carrot.optJSONArray("traffic");
                 if (trArr != null) {
@@ -722,6 +827,23 @@ public final class HudState {
         s.sdiType = 2;
         s.sdiSpeedLimit = 80;
         s.sdiDistM = 1850;
+        double tlCycle = parked ? 0.0 : (tSec % 24.0);
+        if (!parked && tlCycle >= 10.0 && tlCycle < 15.0) {
+            s.trafficState = TL_RED;
+            s.longXState = XSTATE_E2E_STOP;
+            s.trafficStopDistM = (float) (34.0 - (tlCycle - 10.0) * 4.0);
+            s.trafficLightMs = System.currentTimeMillis();
+        } else if (!parked && tlCycle >= 15.0 && tlCycle < 18.0) {
+            s.trafficState = TL_GREEN;
+            s.longXState = 2;
+            s.trafficStopDistM = 0f;
+            s.trafficLightMs = System.currentTimeMillis();
+        } else {
+            s.trafficState = TL_OFF;
+            s.longXState = 1;
+            s.trafficStopDistM = 0f;
+            s.trafficLightMs = 0L;
+        }
 
         s.tpmsFlPsi = 38f; s.tpmsFrPsi = 38f; s.tpmsRlPsi = 39f; s.tpmsRrPsi = 39f;
 
@@ -738,13 +860,19 @@ public final class HudState {
         s.coolantC = 90; s.rpm = parked ? 780 : (int) Math.round(1950 + Math.sin(tSec * 0.8) * 320);
         s.volt12 = 14.1; s.runSec = 34 * 60L; s.idleSec = 6 * 60L; s.odoKm = 80690; s.tripKm = 18.4;
 
-        // Media
+        // Media (cycle 4 tracks in demo mode to exercise track-change transition animation)
+        int trackIdx = Math.max(0, ((int) (tSec / 8.0)) % 4);
+        String[] demoTitles = {"Supernova", "How Sweet", "해야 (HEYA)", "Magnetic"};
+        String[] demoArtists = {"aespa", "NewJeans", "IVE", "ILLIT"};
+        String[] demoAlbums = {"Armageddon", "How Sweet", "IVE SWITCH", "SUPER REAL ME"};
+        int[] demoDurs = {178, 219, 190, 161};
         s.mediaSource = "Bluetooth";
-        s.mediaTitle = "Supernova";
-        s.mediaArtist = "aespa";
-        s.mediaAlbum = "Armageddon";
-        s.mediaDurSec = 178;
-        s.mediaPosSec = ((int) tSec + 104) % 178;
+        s.mediaTitle = demoTitles[trackIdx];
+        s.mediaArtist = demoArtists[trackIdx];
+        s.mediaAlbum = demoAlbums[trackIdx];
+        s.mediaDurSec = demoDurs[trackIdx];
+        s.mediaPosSec = (38 + (int) tSec) % s.mediaDurSec;
+        s.albumArtSeq = trackIdx + 1;
         s.mediaPlaying = true;
 
         // Climate

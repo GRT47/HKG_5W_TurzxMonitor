@@ -1,6 +1,7 @@
 package com.hkg.huddisplay;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.os.SystemClock;
 import android.view.Choreographer;
@@ -39,6 +40,7 @@ public final class HudView extends View implements Choreographer.FrameCallback {
     private boolean car3dEnabled = true;
     private int carColorId = 0;
     private int trafficMode = HudState.TRAFFIC_CLEAN;
+    private int hudStyle = HudState.STYLE_CLASSIC;
 
     private HudState latestSnap = new HudState();
     private final long startMs = SystemClock.uptimeMillis();
@@ -147,6 +149,14 @@ public final class HudView extends View implements Choreographer.FrameCallback {
         this.onOpenSettings = listener;
     }
 
+    public void setHudStyle(int style) {
+        int clamped = HudState.clampHudStyle(style);
+        this.hudStyle = clamped;
+        this.renderer.setHudStyle(clamped);
+        this.prevInit = false;
+        forceDashboardRefresh();
+    }
+
     public void configure(boolean demo, boolean demoParked, int themeMode, int powertrainMode,
                           boolean standbyOnScreenOff, boolean showStatusPill,
                           boolean car3dEnabled, int carColorId) {
@@ -204,9 +214,21 @@ public final class HudView extends View implements Choreographer.FrameCallback {
         HudState snap;
         if (manualMode && manualProvider != null) {
             snap = manualProvider.buildSnapshot((nowMs - startMs) / 1000.0);
+            if (snap.albumArt == null) {
+                Bitmap demoArt = renderer.getDemoAlbumArt();
+                if (demoArt != null) {
+                    snap.hasAlbumArt = true;
+                    snap.albumArt = demoArt;
+                }
+            }
         } else if (demoMode) {
             boolean ice = powertrainMode == HudState.PT_ICE;
             snap = HudState.buildDemoSnapshot((nowMs - startMs) / 1000.0, ice, demoParked);
+            Bitmap demoArt = renderer.getDemoAlbumArt();
+            if (demoArt != null) {
+                snap.hasAlbumArt = true;
+                snap.albumArt = demoArt;
+            }
         } else if (telemetryClient != null) {
             snap = telemetryClient.snapshot();
         } else {
@@ -235,9 +257,14 @@ public final class HudView extends View implements Choreographer.FrameCallback {
         boolean immediateMode = !prevInit || active != prevActive || light != prevLight || ice != prevIce;
         boolean modeChanged = immediateMode || parked != prevParked || active3d != prevActive3d;
 
-        // 1. Slow dashboard cards: immediate on mode/theme/standby change, otherwise change-driven >= 400ms
+        // 1. Slow dashboard cards: 60fps during track transition; 50ms when animated borderless style, else >= 400ms
         int dh = renderer.computeDashboardHash(snap);
-        if (immediateMode || (active && dh != lastDashHash && (nowMs - lastDashDrawMs >= 400L))) {
+        boolean trackAnim = renderer.isTrackTransitioning();
+        long dashIntervalMs = trackAnim ? 0L : (renderer.hasAnimatedDashboard() ? 50L : 400L);
+        boolean dashDue = (trackAnim || renderer.hasAnimatedDashboard())
+                ? (active && (nowMs - lastDashDrawMs >= dashIntervalMs))
+                : (active && dh != lastDashHash && (nowMs - lastDashDrawMs >= dashIntervalMs));
+        if (immediateMode || dashDue) {
             lastDashHash = dh;
             lastDashDrawMs = nowMs;
             invalidate();

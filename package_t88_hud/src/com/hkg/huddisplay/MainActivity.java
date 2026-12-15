@@ -24,6 +24,8 @@ import android.view.View;
 import android.view.ViewOutlineProvider;
 import android.view.Window;
 import android.view.WindowManager;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
@@ -33,6 +35,8 @@ import android.widget.ProgressBar;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 import org.json.JSONObject;
@@ -51,6 +55,7 @@ public final class MainActivity extends Activity {
     public static final String KEY_COMMA_IP = "comma_ip";
     public static final String KEY_COMMA_DIRECT = "comma_direct";
     public static final String KEY_THEME = "theme_mode";
+    public static final String KEY_HUD_STYLE = "hud_style";
     public static final String KEY_PT = "pt_mode";
     public static final String KEY_AUTO_START = "auto_start";
     public static final String KEY_STANDBY = "standby_screen_off";
@@ -66,6 +71,10 @@ public final class MainActivity extends Activity {
     private static final long AUTO_UPDATE_INITIAL_DELAY_MS = 8000L;
     private static final long AUTO_UPDATE_INTERVAL_MS = 3L * 3600L * 1000L;
 
+    private FrameLayout rootLayout;
+    private FrameLayout.LayoutParams vizBgLp;
+    private FrameLayout.LayoutParams carLp;
+    private FrameLayout.LayoutParams overlayLp;
     private HudView hudView;
     private HudVizBgView vizBgView;
     private Car3dView car3dView;
@@ -121,6 +130,7 @@ public final class MainActivity extends Activity {
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
+        this.rootLayout = root;
 
         hudView = new HudView(this);
         hudView.setBackgroundColor(Color.BLACK);
@@ -147,59 +157,31 @@ public final class MainActivity extends Activity {
         ViewOutlineProvider vizOutline = new ViewOutlineProvider() {
             @Override
             public void getOutline(View view, Outline outline) {
-                float sc = Math.min(view.getWidth() / 864f, view.getHeight() / 576f);
-                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), 28f * Math.max(0.25f, sc));
+                float sc = Math.max(0.25f, view.getHeight() / HudRenderer.VIZ_H);
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), 28f * sc);
             }
         };
 
-        final FrameLayout.LayoutParams vizBgLp = new FrameLayout.LayoutParams(864, 576, Gravity.TOP | Gravity.START);
+        vizBgLp = new FrameLayout.LayoutParams(864, 576, Gravity.TOP | Gravity.START);
         vizBgLp.leftMargin = 16;
         vizBgLp.topMargin = 16;
         vizBgView.setOutlineProvider(vizOutline);
         vizBgView.setClipToOutline(true);
         root.addView(vizBgView, vizBgLp);
 
-        final FrameLayout.LayoutParams carLp = new FrameLayout.LayoutParams(864, 576, Gravity.TOP | Gravity.START);
+        carLp = new FrameLayout.LayoutParams(864, 576, Gravity.TOP | Gravity.START);
         carLp.leftMargin = 16;
         carLp.topMargin = 16;
         car3dView.setOutlineProvider(vizOutline);
         car3dView.setClipToOutline(true);
         root.addView(car3dView, carLp);
 
-        final FrameLayout.LayoutParams overlayLp = new FrameLayout.LayoutParams(864, 576, Gravity.TOP | Gravity.START);
+        overlayLp = new FrameLayout.LayoutParams(864, 576, Gravity.TOP | Gravity.START);
         overlayLp.leftMargin = 16;
         overlayLp.topMargin = 16;
         root.addView(overlayView, overlayLp);
 
-        root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-            int rw = r - l, rh = b - t;
-            if (rw <= 0 || rh <= 0) return;
-            float sx = rw / HudRenderer.HUD_W;
-            float sy = rh / HudRenderer.HUD_H;
-            int nx = Math.round(16f * sx);
-            int ny = Math.round(16f * sy);
-            int nw = Math.round(864f * sx);
-            int nh = Math.round(576f * sy);
-            if (carLp.leftMargin != nx || carLp.topMargin != ny || carLp.width != nw || carLp.height != nh) {
-                vizBgLp.leftMargin = nx;
-                vizBgLp.topMargin = ny;
-                vizBgLp.width = nw;
-                vizBgLp.height = nh;
-                vizBgView.requestLayout();
-                vizBgView.invalidateOutline();
-                carLp.leftMargin = nx;
-                carLp.topMargin = ny;
-                carLp.width = nw;
-                carLp.height = nh;
-                car3dView.requestLayout();
-                car3dView.invalidateOutline();
-                overlayLp.leftMargin = nx;
-                overlayLp.topMargin = ny;
-                overlayLp.width = nw;
-                overlayLp.height = nh;
-                overlayView.requestLayout();
-            }
-        });
+        root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> updateVizBounds());
 
         setContentView(root);
 
@@ -214,9 +196,9 @@ public final class MainActivity extends Activity {
         hudView.setTelemetryClient(telemetryClient);
         debugWebServer = new HudDebugWebServer(getAssets(), new HudDebugWebServer.Listener() {
             @Override
-            public void onApplyAppConfig(final String mode, final Integer theme, final Integer pt,
-                                         final Boolean car3d, final Integer carColor, final Boolean statusPill,
-                                         final Integer trafficMode) {
+            public void onApplyAppConfig(final String mode, final Integer theme, final Integer hudStyle,
+                                         final Integer pt, final Boolean car3d, final Integer carColor,
+                                         final Boolean statusPill, final Integer trafficMode) {
                 uiHandler.post(new Runnable() {
                     @Override
                     public void run() {
@@ -240,6 +222,10 @@ public final class MainActivity extends Activity {
                             changed = true;
                         }
                         if (theme != null) { ed.putInt(KEY_THEME, theme.intValue()); changed = true; }
+                        if (hudStyle != null) {
+                            ed.putInt(KEY_HUD_STYLE, HudState.clampHudStyle(hudStyle.intValue()));
+                            changed = true;
+                        }
                         if (pt != null) { ed.putInt(KEY_PT, pt.intValue()); changed = true; }
                         if (car3d != null) { ed.putBoolean(KEY_CAR3D, car3d.booleanValue()); changed = true; }
                         if (carColor != null) { ed.putInt(KEY_CAR3D_COLOR, Math.max(0, Math.min(4, carColor.intValue()))); changed = true; }
@@ -300,9 +286,11 @@ public final class MainActivity extends Activity {
                     boolean dp = prefs.getBoolean(KEY_DEMO_PARK, false);
                     String m = manualModeActive ? "manual" : (!d ? "live" : (dp ? "demo_park" : "demo_drive"));
                     int th = prefs.getInt(KEY_THEME, HudState.THEME_AUTO);
+                    int hs = HudState.clampHudStyle(prefs.getInt(KEY_HUD_STYLE, HudState.STYLE_CLASSIC));
                     int ptm = prefs.getInt(KEY_PT, HudState.PT_AUTO);
                     app.put("mode", m);
                     app.put("theme", th == HudState.THEME_DARK ? "dark" : (th == HudState.THEME_LIGHT ? "light" : "auto"));
+                    app.put("hudStyle", HudState.hudStyleKey(hs));
                     app.put("pt", ptm == HudState.PT_EV ? "ev" : (ptm == HudState.PT_ICE ? "ice" : "auto"));
                     app.put("car3d", prefs.getBoolean(KEY_CAR3D, true));
                     app.put("carColor", prefs.getInt(KEY_CAR3D_COLOR, 0));
@@ -398,6 +386,11 @@ public final class MainActivity extends Activity {
             ed.putInt(KEY_THEME, t);
             changed = true;
         }
+        String styleStr = intent.getStringExtra("hud_style");
+        if (styleStr != null) {
+            ed.putInt(KEY_HUD_STYLE, HudState.parseHudStyle(styleStr));
+            changed = true;
+        }
         String pt = intent.getStringExtra("pt");
         if (pt != null) {
             int p = "ev".equalsIgnoreCase(pt) ? HudState.PT_EV
@@ -444,6 +437,7 @@ public final class MainActivity extends Activity {
         boolean demo = prefs.getBoolean(KEY_DEMO, false);
         boolean parked = prefs.getBoolean(KEY_DEMO_PARK, false);
         int theme = prefs.getInt(KEY_THEME, HudState.THEME_AUTO);
+        int hudStyle = HudState.clampHudStyle(prefs.getInt(KEY_HUD_STYLE, HudState.STYLE_CLASSIC));
         int pt = prefs.getInt(KEY_PT, HudState.PT_AUTO);
         boolean standby = prefs.getBoolean(KEY_STANDBY, true);
         boolean pill = prefs.getBoolean(KEY_STATUS_PILL, true);
@@ -457,7 +451,12 @@ public final class MainActivity extends Activity {
         if (hudView != null) {
             hudView.setManualMode(manualModeActive);
             hudView.configure(demo, parked, theme, pt, standby, pill, car3d, carColor, trafficMode);
+            hudView.setHudStyle(hudStyle);
         }
+        boolean clipClassic = (hudStyle == HudState.STYLE_CLASSIC);
+        if (vizBgView != null) vizBgView.setClipToOutline(clipClassic);
+        if (car3dView != null) car3dView.setClipToOutline(clipClassic);
+        updateVizBounds();
         if (car3dView != null) {
             car3dView.setVisibility(car3d ? View.VISIBLE : View.INVISIBLE);
             car3dView.setRenderPaused(!car3d);
@@ -469,6 +468,42 @@ public final class MainActivity extends Activity {
             String repo = prefs.getString(KEY_UPDATE_REPO, AppUpdater.DEFAULT_REPO);
             String br = prefs.getString(KEY_UPDATE_BRANCH, AppUpdater.DEFAULT_BRANCH);
             appUpdater.configure(repo, br);
+        }
+    }
+
+    private void updateVizBounds() {
+        if (rootLayout == null || hudView == null || vizBgLp == null || carLp == null || overlayLp == null) {
+            return;
+        }
+        int rw = rootLayout.getWidth();
+        int rh = rootLayout.getHeight();
+        if (rw <= 0 || rh <= 0) return;
+        float sx = rw / HudRenderer.HUD_W;
+        float sy = rh / HudRenderer.HUD_H;
+        float vizW = hudView.getRenderer().getVizWidth();
+        float vizH = hudView.getRenderer().getVizHeight();
+        int nx = Math.round(16f * sx);
+        int ny = Math.round(16f * sy);
+        int nw = Math.round(vizW * sx);
+        int nh = Math.round(vizH * sy);
+        if (carLp.leftMargin != nx || carLp.topMargin != ny || carLp.width != nw || carLp.height != nh) {
+            vizBgLp.leftMargin = nx;
+            vizBgLp.topMargin = ny;
+            vizBgLp.width = nw;
+            vizBgLp.height = nh;
+            vizBgView.requestLayout();
+            vizBgView.invalidateOutline();
+            carLp.leftMargin = nx;
+            carLp.topMargin = ny;
+            carLp.width = nw;
+            carLp.height = nh;
+            car3dView.requestLayout();
+            car3dView.invalidateOutline();
+            overlayLp.leftMargin = nx;
+            overlayLp.topMargin = ny;
+            overlayLp.width = nw;
+            overlayLp.height = nh;
+            overlayView.requestLayout();
         }
     }
 
@@ -793,6 +828,30 @@ public final class MainActivity extends Activity {
         rgTheme.check(curTheme == HudState.THEME_DARK ? 11 : (curTheme == HudState.THEME_LIGHT ? 12 : 10));
         root.addView(rgTheme);
 
+        TextView styleLbl = new TextView(this);
+        styleLbl.setText("HUD 디자인 테마 (기본 비율 · 경계없는 스타일 선택)");
+        styleLbl.setPadding(0, 12, 0, 4);
+        root.addView(styleLbl);
+        final int savedHudStyle = HudState.clampHudStyle(prefs.getInt(KEY_HUD_STYLE, HudState.STYLE_CLASSIC));
+        final String[] styleLabels = new String[HudState.STYLE_COUNT];
+        for (int i = 0; i < HudState.STYLE_COUNT; i++) styleLabels[i] = HudState.hudStyleLabel(i);
+        final Spinner spHudStyle = new Spinner(this);
+        ArrayAdapter<String> styleAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, styleLabels);
+        styleAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spHudStyle.setAdapter(styleAdapter);
+        spHudStyle.setSelection(savedHudStyle, false);
+        spHudStyle.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+                if (hudView != null) hudView.setHudStyle(pos);
+                boolean clipC = (pos == HudState.STYLE_CLASSIC);
+                if (vizBgView != null) vizBgView.setClipToOutline(clipC);
+                if (car3dView != null) car3dView.setClipToOutline(clipC);
+            }
+            @Override public void onNothingSelected(AdapterView<?> parent) {}
+        });
+        root.addView(spHudStyle);
+
         TextView ptLbl = new TextView(this);
         ptLbl.setText("차종 표시");
         ptLbl.setPadding(0, 10, 0, 4);
@@ -960,6 +1019,7 @@ public final class MainActivity extends Activity {
                     boolean park = mId == 3;
                     int tId = rgTheme.getCheckedRadioButtonId();
                     int t = tId == 11 ? HudState.THEME_DARK : (tId == 12 ? HudState.THEME_LIGHT : HudState.THEME_AUTO);
+                    int hs = HudState.clampHudStyle(spHudStyle.getSelectedItemPosition());
                     int pId = rgPt.getCheckedRadioButtonId();
                     int p = pId == 21 ? HudState.PT_EV : (pId == 22 ? HudState.PT_ICE : HudState.PT_AUTO);
                     int cId = rgColor.getCheckedRadioButtonId();
@@ -975,6 +1035,7 @@ public final class MainActivity extends Activity {
                             .putString(KEY_HUB_IP, etHub.getText().toString().trim())
                             .putString(KEY_COMMA_IP, etComma.getText().toString().trim())
                             .putInt(KEY_THEME, t)
+                            .putInt(KEY_HUD_STYLE, hs)
                             .putInt(KEY_PT, p)
                             .putInt(KEY_TRAFFIC_MODE, tm)
                             .putBoolean(KEY_COMMA_DIRECT, cbCommaDirect.isChecked())
@@ -995,8 +1056,25 @@ public final class MainActivity extends Activity {
                         showOverlayPermissionDialog();
                     }
                 })
-                .setNegativeButton("닫기", (d, w) -> applyImmersiveUi())
+                .setNegativeButton("닫기", (d, w) -> {
+                    if (hudView != null) {
+                        hudView.setHudStyle(savedHudStyle);
+                    }
+                    boolean clipC = (savedHudStyle == HudState.STYLE_CLASSIC);
+                    if (vizBgView != null) vizBgView.setClipToOutline(clipC);
+                    if (car3dView != null) car3dView.setClipToOutline(clipC);
+                    applyImmersiveUi();
+                })
                 .create();
+        dlg.setOnCancelListener(d -> {
+            if (hudView != null) {
+                hudView.setHudStyle(savedHudStyle);
+            }
+            boolean clipC = (savedHudStyle == HudState.STYLE_CLASSIC);
+            if (vizBgView != null) vizBgView.setClipToOutline(clipC);
+            if (car3dView != null) car3dView.setClipToOutline(clipC);
+            applyImmersiveUi();
+        });
         dlg.show();
     }
 }

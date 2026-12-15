@@ -104,6 +104,7 @@ public final class HudRenderer {
     private final Paint pShade = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pBmp = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private final Paint pArtBmp = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Paint pAdd = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pIcon = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pStatus = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -138,6 +139,14 @@ public final class HudRenderer {
     private float smoothCamCurve = 0f;
     private float curEffCurve = 0f;
     private float curChaseYawDeg = 0f;
+
+    private static final float TRACK_TRANS_SEC = 0.62f;
+    private String trackLastKey = null;
+    private String prevTrackTitle = "", prevTrackSub = "", curTrackTitle = "", curTrackSub = "";
+    private Bitmap prevTrackArt = null, curTrackArt = null;
+    private float trackTransP = 1f;
+    private float tlAlpha = 0f, tlPulseSec = 0f, tlGreenBoostSec = 0f;
+    private int tlDisplayState = HudState.TL_OFF, tlPrevState = HudState.TL_OFF;
     private float smoothLeadDist = 0f;
     private float smoothLeadY = 0f;
     private float smoothLeadAccel = 0f;
@@ -163,6 +172,46 @@ public final class HudRenderer {
     private final float[] smoothLaneProb = new float[ModelRoadGeometry.NUM_LANES];
     private final float[][] smoothEdgeY = new float[ModelRoadGeometry.NUM_EDGES][ModelRoadGeometry.NUM_STATIONS];
     private final float[] smoothEdgeConf = new float[ModelRoadGeometry.NUM_EDGES];
+
+    public static final float VIZ_W = 864f;
+    public static final float VIZ_H = 576f;
+
+    private int hudStyle = HudState.STYLE_CLASSIC;
+    private final float[] activeVizBuf = new float[]{16f, 16f, VIZ_W, VIZ_H, 28f};
+
+    public void setHudStyle(int style) {
+        this.hudStyle = HudState.clampHudStyle(style);
+    }
+
+    public int getHudStyle() {
+        return hudStyle;
+    }
+
+    public boolean isBorderlessStyle() {
+        return hudStyle != HudState.STYLE_CLASSIC;
+    }
+
+    public boolean hasAnimatedDashboard() {
+        return hudStyle != HudState.STYLE_CLASSIC;
+    }
+
+    public float getVizWidth() {
+        return VIZ_W;
+    }
+
+    public float getVizHeight() {
+        return VIZ_H;
+    }
+
+    private float[] activeVizRect() {
+        float[] base = curL != null ? curL.rect("viz") : null;
+        activeVizBuf[0] = base != null ? base[0] : 16f;
+        activeVizBuf[1] = base != null ? base[1] : 16f;
+        activeVizBuf[2] = base != null ? base[2] : VIZ_W;
+        activeVizBuf[3] = base != null ? base[3] : VIZ_H;
+        activeVizBuf[4] = (base != null && base.length > 4) ? base[4] : 28f;
+        return activeVizBuf;
+    }
 
     public void setTrafficMode(int mode) {
         this.trafficMode = (mode == HudState.TRAFFIC_WIDE) ? HudState.TRAFFIC_WIDE : HudState.TRAFFIC_CLEAN;
@@ -440,10 +489,9 @@ public final class HudRenderer {
 
     public boolean isInTpmsRect(float nx, float ny) {
         if (curL == null) return false;
-        float[] vz = curL.rect("viz");
+        float[] vz = activeVizRect();
         float[] tr = curL.rect("tpms");
-        float vx = vz != null ? vz[0] : 16f, vy = vz != null ? vz[1] : 16f;
-        float vw = vz != null ? vz[2] : 864f, vh = vz != null ? vz[3] : 576f;
+        float vx = vz[0], vy = vz[1], vw = vz[2], vh = vz[3];
         float tx = tr != null ? tr[0] : 679.8f, ty = tr != null ? tr[1] : 450.0f;
         float tw = tr != null ? tr[2] : 184.3f, th = tr != null ? tr[3] : 126.0f;
         float x = vx + nx * vw;
@@ -514,17 +562,24 @@ public final class HudRenderer {
         boolean active = stepSimulation(s, themePref, ptPref, standbyOnScreenOff, external3dCar, bodyColorId, demoMode, out3dState);
         renderDashboardOnly(c, viewW, viewH, s);
         if (active && curL != null) {
-            float[] vz = curL.rect("viz");
+            float[] vz = activeVizRect();
             if (vz != null) {
                 int sc = c.save();
                 c.scale(viewW / HUD_W, viewH / HUD_H);
                 int scVz = c.save();
-                path.reset();
-                rf.set(vz[0], vz[1], vz[0] + vz[2], vz[1] + vz[3]);
-                float rad = vz.length > 4 ? vz[4] : 28f;
-                path.addRoundRect(rf, rad, rad, Path.Direction.CW);
-                c.clipPath(path);
+                if (!isBorderlessStyle()) {
+                    path.reset();
+                    rf.set(vz[0], vz[1], vz[0] + vz[2], vz[1] + vz[3]);
+                    float rad = vz.length > 4 ? vz[4] : 28f;
+                    path.addRoundRect(rf, rad, rad, Path.Direction.CW);
+                    c.clipPath(path);
+                } else {
+                    c.clipRect(vz[0], vz[1], vz[0] + vz[2], vz[1] + vz[3]);
+                }
                 drawVizBgContent(c, s, vz, external3dCar);
+                if (isBorderlessStyle()) {
+                    drawVizEdgeDissolve(c, vz);
+                }
                 c.restoreToCount(scVz);
                 c.restoreToCount(sc);
             }
@@ -542,6 +597,10 @@ public final class HudRenderer {
 
     public boolean isParkTransitioning() {
         return parkFade > 0.001f && parkFade < 0.999f;
+    }
+
+    public boolean isTrackTransitioning() {
+        return trackTransP < 0.999f;
     }
 
     public boolean stepSimulation(HudState s, int themePref, int ptPref, boolean standbyOnScreenOff,
@@ -568,6 +627,13 @@ public final class HudRenderer {
             smoothCamCurve = 0f;
             intersectionTracker.reset();
             visIntersectionCount = 0;
+            trackLastKey = null;
+            trackTransP = 1f;
+            prevTrackArt = null;
+            tlAlpha = 0f;
+            tlDisplayState = HudState.TL_OFF;
+            tlPrevState = HudState.TL_OFF;
+            tlGreenBoostSec = 0f;
             if (out3dState != null) out3dState.visible = false;
             return false;
         }
@@ -1021,8 +1087,10 @@ public final class HudRenderer {
             camEyeZ = tgtZ + (float) (dist * Math.cos(pitchRad) * Math.cos(yawRad));
             float fov = dFov + (pFov - dFov) * pb;
 
+            float[] vz = activeVizRect();
+            float aspect = vz[2] / Math.max(1f, vz[3]);
             Matrix.setLookAtM(camViewMat, 0, camEyeX, camEyeY, camEyeZ, tgtX, tgtY, tgtZ, 0f, 1f, 0f);
-            Matrix.perspectiveM(camProjMat, 0, fov, 864f / 576f, 0.8f, 220f);
+            Matrix.perspectiveM(camProjMat, 0, fov, aspect, 0.8f, 220f);
             Matrix.multiplyMM(camVpMat, 0, camProjMat, 0, camViewMat, 0);
             camProjScaleX = camProjMat[0];
 
@@ -1035,6 +1103,61 @@ public final class HudRenderer {
                 out3dState.hasSharedCamera = true;
             }
         }
+
+        boolean mediaRealNow = s.mediaTitle != null && !s.mediaTitle.isEmpty() && !"미디어 재생 대기 중".equals(s.mediaTitle);
+        String mediaSubNow = "";
+        if (mediaRealNow) {
+            String ma = s.mediaArtist != null ? s.mediaArtist : "";
+            mediaSubNow = ma;
+            if (s.mediaAlbum != null && !s.mediaAlbum.isEmpty() && !s.mediaAlbum.equals(s.mediaArtist)) {
+                mediaSubNow = mediaSubNow.isEmpty() ? s.mediaAlbum : (mediaSubNow + " · " + s.mediaAlbum);
+            }
+        }
+        String mediaTitleNow = mediaRealNow ? s.mediaTitle : "미디어 재생 대기 중";
+        String mediaKeyNow = mediaRealNow
+                ? (mediaTitleNow + "\n" + mediaSubNow + "\n" + s.albumArtSeq)
+                : ("__IDLE__\n" + s.albumArtSeq);
+        if (trackLastKey == null) {
+            trackLastKey = mediaKeyNow;
+            curTrackTitle = mediaTitleNow;
+            curTrackSub = mediaSubNow;
+            curTrackArt = s.albumArt;
+            trackTransP = 1f;
+        } else if (!trackLastKey.equals(mediaKeyNow)) {
+            prevTrackTitle = curTrackTitle;
+            prevTrackSub = curTrackSub;
+            prevTrackArt = curTrackArt;
+            curTrackTitle = mediaTitleNow;
+            curTrackSub = mediaSubNow;
+            curTrackArt = s.albumArt;
+            trackLastKey = mediaKeyNow;
+            trackTransP = 0f;
+        } else {
+            if (curTrackArt == null && s.albumArt != null) {
+                curTrackArt = s.albumArt;
+            }
+            if (trackTransP < 1f) {
+                trackTransP = Math.min(1f, trackTransP + dt / TRACK_TRANS_SEC);
+            }
+        }
+
+        int tlNow = s.resolveTrafficLightState(wallNowMs);
+        if (tlPrevState == HudState.TL_RED && (tlNow == HudState.TL_GREEN || tlNow == HudState.TL_LEFT)) {
+            tlGreenBoostSec = 3.5f;
+        } else if (tlNow == HudState.TL_RED || tlNow == HudState.TL_OFF || parked) {
+            tlGreenBoostSec = 0f;
+        } else if (tlGreenBoostSec > 0f) {
+            tlGreenBoostSec = Math.max(0f, tlGreenBoostSec - dt);
+        }
+        tlPrevState = tlNow;
+        if (!parked && tlNow != HudState.TL_OFF) {
+            tlDisplayState = tlNow;
+            tlAlpha = Math.min(1f, tlAlpha + dt / 0.22f);
+        } else {
+            tlAlpha = Math.max(0f, tlAlpha - dt / 0.35f);
+            if (tlAlpha <= 0.01f) tlDisplayState = HudState.TL_OFF;
+        }
+        tlPulseSec += dt;
 
         if (out3dState != null) {
             out3dState.speedKph = smoothSpeed;
@@ -1077,6 +1200,7 @@ public final class HudRenderer {
         if (s == null) return 0;
         int h = 17;
         h = 31 * h + (lastStandby ? 1 : 0);
+        h = 31 * h + hudStyle;
         h = 31 * h + (lightTheme ? 1 : 0);
         h = 31 * h + (lastIceMode ? 1 : 0);
         if (lastIceMode) {
@@ -1130,28 +1254,53 @@ public final class HudRenderer {
         if (curL == null || curBase == null || s == null) return;
         int sc = c.save();
         c.scale(viewW / HUD_W, viewH / HUD_H);
-        c.drawBitmap(curBase, 0f, 0f, null);
-        if (lastIceMode) drawIceFuel(c, s);
-        else drawBattery(c, s);
-        drawMedia(c, s);
-        drawClimate(c, s);
+        if (isBorderlessStyle()) {
+            int bg = styleBgColor();
+            pFill.setShader(null);
+            pFill.setColor(bg);
+            c.drawRect(0f, 0f, HUD_W, HUD_H, pFill);
+
+            // Preserve existing bottom classic climate monitor cleanly with a soft top transition.
+            rs.set(0, 600, Math.round(HUD_W), Math.round(HUD_H));
+            rf.set(0f, 600f, HUD_W, HUD_H);
+            c.drawBitmap(curBase, rs, rf, pBmp);
+            drawHvacSeamBridge(c, bg);
+
+            drawStyledPowertrain(c, s);
+            drawStyledMedia(c, s);
+            drawClimate(c, s);
+        } else {
+            c.drawBitmap(curBase, 0f, 0f, null);
+            if (lastIceMode) drawIceFuel(c, s);
+            else drawBattery(c, s);
+            drawMedia(c, s);
+            drawClimate(c, s);
+        }
         c.restoreToCount(sc);
     }
 
     public void renderVizBg(Canvas c, int viewW, int viewH, HudState s, boolean external3dCar) {
         ensureInit();
         if (lastStandby || !assetsOk || curL == null || curBase == null || viewW <= 0 || viewH <= 0 || s == null) return;
-        float[] vz = curL.rect("viz");
+        float[] vz = activeVizRect();
         if (vz == null) return;
         int sc = c.save();
         c.scale(viewW / vz[2], viewH / vz[3]);
         c.translate(-vz[0], -vz[1]);
-        int x0 = Math.round(vz[0]), y0 = Math.round(vz[1]);
-        int x1 = Math.round(vz[0] + vz[2]), y1 = Math.round(vz[1] + vz[3]);
-        rs.set(x0, y0, x1, y1);
-        rf.set(vz[0], vz[1], vz[0] + vz[2], vz[1] + vz[3]);
-        c.drawBitmap(curBase, rs, rf, pBmp);
-        drawVizBgContent(c, s, vz, external3dCar);
+        if (isBorderlessStyle()) {
+            pFill.setShader(null);
+            pFill.setColor(styleBgColor());
+            c.drawRect(vz[0], vz[1], vz[0] + vz[2], vz[1] + vz[3], pFill);
+            drawVizBgContent(c, s, vz, external3dCar);
+            drawVizEdgeDissolve(c, vz);
+        } else {
+            int x0 = Math.round(vz[0]), y0 = Math.round(vz[1]);
+            int x1 = Math.round(vz[0] + vz[2]), y1 = Math.round(vz[1] + vz[3]);
+            rs.set(x0, y0, x1, y1);
+            rf.set(vz[0], vz[1], vz[0] + vz[2], vz[1] + vz[3]);
+            c.drawBitmap(curBase, rs, rf, pBmp);
+            drawVizBgContent(c, s, vz, external3dCar);
+        }
         c.restoreToCount(sc);
     }
 
@@ -1198,7 +1347,7 @@ public final class HudRenderer {
         String gear = (s.gearPos != null && !s.gearPos.isEmpty()) ? s.gearPos : "D";
         boolean drivingGear = !"P".equals(gear);
         int spdDisp = Math.max(0, Math.round(smoothSpeed));
-        float[] vz = curL.rect("viz");
+        float[] vz = activeVizRect();
 
         boolean anyDoor = hasAnyOpenDoor();
         boolean driveOrbit = external3dCar && isDriveOrbitActive();
@@ -1680,8 +1829,10 @@ public final class HudRenderer {
         float tw = pStatus.measureText(txt);
         float px = 492f - tw * 0.5f;
         float py = 26f;
-        roundRect(c, px - 22f, py - 11f, px + tw + 12f, py + 14f, 12f,
-                lightTheme ? 0xD9FFFFFF : 0xB8111318);
+        if (!isBorderlessStyle()) {
+            roundRect(c, px - 22f, py - 11f, px + tw + 12f, py + 14f, 12f,
+                    lightTheme ? 0xD9FFFFFF : 0xB8111318);
+        }
         pFill.setShader(null);
         pFill.setColor(dotCol);
         c.drawCircle(px - 10f, py + 1.5f, 4.5f, pFill);
@@ -2602,16 +2753,25 @@ public final class HudRenderer {
         if ("D".equals(gear) || "R".equals(gear)) {
             boolean apPath = s.isCruiseEngaged() || s.isSteeringEngaged();
             float sEnd = hasLead ? Math.max(3.5f, leadS - 1.6f) : 82f;
+            int themeRgb = styleAccentColor() & 0x00FFFFFF;
             int rgb = lightTheme
-                    ? (crit ? 0xDC2626 : (close ? 0xD97706 : (apPath ? 0x2563EB : 0x475569)))
-                    : (crit ? 0xE31937 : (close ? 0xF5A623 : (apPath ? 0x3E6AE1 : 0xC8CDD7)));
-            int coreRgb = (apPath && !close) ? blendRgb(rgb, lightTheme ? 0x60A5FA : 0x74B3FF, 0.28f) : rgb;
-            int aMax = lightTheme ? ((apPath || close) ? 195 : 72) : ((apPath || close) ? 185 : 58);
-            drawFeatheredPath3d(c, m, vx, vy, vw, vh, curve, sEnd, hasLead, rgb, coreRgb, aMax);
+                    ? (crit ? 0xDC2626 : (close ? 0xD97706 : (apPath ? (isBorderlessStyle() ? themeRgb : 0x2563EB) : 0x475569)))
+                    : (crit ? 0xE31937 : (close ? 0xF5A623 : (apPath ? (isBorderlessStyle() ? themeRgb : 0x3E6AE1) : 0xC8CDD7)));
+            int hiRgb = isBorderlessStyle() ? (styleAccent2Color() & 0x00FFFFFF) : (lightTheme ? 0x60A5FA : 0x74B3FF);
+            int coreRgb = (apPath && !close) ? blendRgb(rgb, hiRgb, 0.28f) : rgb;
+            float animBreath = isBorderlessStyle() ? (0.90f + 0.14f * (float) Math.sin(camSimTimeSec * 2.4f)) : 1.0f;
+            int aMax = Math.round((lightTheme ? ((apPath || close) ? 195 : 72) : ((apPath || close) ? 185 : 58)) * animBreath);
+            drawFeatheredPath3d(c, m, vx, vy, vw, vh, curve, sEnd, hasLead, rgb, coreRgb, Math.min(235, aMax));
+            if (isBorderlessStyle()) {
+                drawStyleRoadAccents3d(c, m, vx, vy, vw, vh, curve, sEnd);
+            }
         }
 
         // 3b. Virtual intersection stop bar, crosswalk zebra & TBT turn guide ribbon (crisp above road & path)
         drawVirtualIntersectionMarkings3d(c, m, vx, vy, vw, vh, curve);
+        if ("D".equals(gear)) {
+            drawTrafficStopBar3d(c, m, vx, vy, vw, vh, curve, s, hasLead);
+        }
 
         // 4. Stabilized neighboring vehicles + lead vehicle sorted farthest-first by 3D clip depth
         int trCount = trafficTracker.getVisibleTracks(visTracks);
@@ -3026,6 +3186,37 @@ public final class HudRenderer {
                         null, 0, ribbonColors, 0, null, 0, 0, pFill);
             }
         }
+        if (tlAlpha > 0.02f && tlDisplayState == HudState.TL_RED && "D".equals(gear)) {
+            float stopD = (s.trafficStopDistM >= 5f && s.trafficStopDistM <= 55f) ? s.trafficStopDistM : 22f;
+            if (hasLead) {
+                stopD = Math.min(stopD, Math.max(5f, smoothLeadDist - 2.2f));
+            }
+            if (stopD >= 4.5f) {
+                float stopX = camX(egoD, stopD);
+                float glowHalf = 0.72f;
+                int washA = Math.round(74f * tlAlpha);
+                path.reset();
+                path.moveTo(camU(stopX - glowHalf, -1.86f), camV(stopX - glowHalf));
+                path.lineTo(camU(stopX - glowHalf, 1.86f), camV(stopX - glowHalf));
+                path.lineTo(camU(stopX + glowHalf, 1.86f), camV(stopX + glowHalf));
+                path.lineTo(camU(stopX + glowHalf, -1.86f), camV(stopX + glowHalf));
+                path.close();
+                pFill.setShader(null);
+                pFill.setColor((washA << 24) | 0xFF3B30);
+                c.drawPath(path, pFill);
+
+                float barHalf = 0.26f;
+                int barA = Math.round(225f * tlAlpha);
+                path.reset();
+                path.moveTo(camU(stopX - barHalf, -1.78f), camV(stopX - barHalf));
+                path.lineTo(camU(stopX - barHalf, 1.78f), camV(stopX - barHalf));
+                path.lineTo(camU(stopX + barHalf, 1.78f), camV(stopX + barHalf));
+                path.lineTo(camU(stopX + barHalf, -1.78f), camV(stopX + barHalf));
+                path.close();
+                pFill.setColor((barA << 24) | 0xFF453A);
+                c.drawPath(path, pFill);
+            }
+        }
 
         int trCount = trafficTracker.getVisibleTracks(visTracks);
         int n = (hasLead ? 1 : 0) + trCount;
@@ -3315,8 +3506,21 @@ public final class HudRenderer {
     // ---- Overlays: Speed, Telltales, Limit, Wheel, Cruise, TBT, TPMS, Lane ----
 
     private void drawVizOverlays(Canvas c, HudState s, float[] vz, String gear, int spd, boolean parked, boolean iceMode) {
-        copyActive(c, curL.rect("prnd" + gear));
-        field(c, "speed", String.valueOf(spd), 0);
+        if (isBorderlessStyle()) {
+            String[] gears = {"P", "R", "N", "D"};
+            String[] keys = {"prndP", "prndR", "prndN", "prndD"};
+            for (int i = 0; i < gears.length; i++) {
+                float[] gr = curL.rect(keys[i]);
+                if (gr == null) continue;
+                boolean act = gears[i].equals(gear);
+                text(c, gears[i], gr[0], gr[1] + 17f, 18f, act, act ? stylePriColor() : styleDimColor());
+            }
+            field(c, "speed", String.valueOf(spd), styleSpeedColor());
+            text(c, "km/h", 78f, 174f, 19f, false, styleMutColor());
+        } else {
+            copyActive(c, curL.rect("prnd" + gear));
+            field(c, "speed", String.valueOf(spd), 0);
+        }
         drawTelltales(c, String.valueOf(spd), s.pbrake, iceMode, s.milOn);
 
         int maxPdw = Math.max(Math.max(s.pdwFl, Math.max(s.pdwFc, s.pdwFr)),
@@ -3346,7 +3550,9 @@ public final class HudRenderer {
             if (wr != null) {
                 float cx = wr[0] + wr[2] / 2f, cy = wr[1] + wr[3] / 2f, u = wr[2] / 24f;
                 boolean steerOn = s.isSteeringEngaged() || s.isCruiseEngaged();
-                int col = themeColor(steerOn ? 0xFF6E95FF : 0xFF5A5D64, lightTheme);
+                int col = isBorderlessStyle()
+                        ? (steerOn ? styleAccentColor() : styleDimColor())
+                        : themeColor(steerOn ? 0xFF6E95FF : 0xFF5A5D64, lightTheme);
                 int sc = c.save();
                 c.rotate(Math.max(-540f, Math.min(540f, -smoothSteer)), cx, cy);
                 pStroke.setColor(col);
@@ -3363,18 +3569,20 @@ public final class HudRenderer {
                 c.restoreToCount(sc);
             }
 
-            if (s.isCruiseEngaged()) field(c, "cruise", String.valueOf(s.cruiseKph), 0);
+            if (s.isCruiseEngaged()) field(c, "cruise", String.valueOf(s.cruiseKph), isBorderlessStyle() ? styleAccentColor() : 0);
             if (camera && s.sdiDistM > 0) {
                 int d = s.sdiDistM;
                 String ds = d >= 1000 ? String.format(Locale.US, "%.1f km", d / 1000.0) : (d + " m");
                 boolean section = s.sdiType == 2 || s.sdiType == 3 || s.sdiType == 4 || d >= 800;
-                field(c, "sect", section ? ("구간단속 " + ds + " · 평균 " + Math.max(spd, limit)) : ("과속카메라 " + ds), 0);
+                field(c, "sect", section ? ("구간단속 " + ds + " · 평균 " + Math.max(spd, limit)) : ("과속카메라 " + ds),
+                        isBorderlessStyle() ? styleMutColor() : 0);
             }
         }
 
         boolean tbt = !parked && !pdwHide && s.tbtDistM > 0 && vz != null;
         lastTbtActive = false;
         if (tbt) drawTbt(c, s, vz);
+        if (!parked && !pdwHide && tlAlpha > 0.02f && vz != null) drawTrafficLightSign(c, s, vz);
         if (!pdwHide && pdwCamBlend < 0.15f) drawTpms(c, s, vz, false);
         if (!parked && !pdwHide) {
             Field lf = curL.fields.get("lane");
@@ -3382,8 +3590,9 @@ public final class HudRenderer {
                     : ((s.commaConnected || s.commaDirectConnected) ? ((s.isCruiseEngaged() || s.isSteeringEngaged()) ? "ON" : "대기") : "--");
             if (lf != null) {
                 float pw = measure("차선 ", lf.size, false);
-                text(c, "차선 ", lf.x - pw, lf.y, lf.size, false, themeColor(0xFF5A5D64, lightTheme));
-                field(c, "lane", lane, 0);
+                text(c, "차선 ", lf.x - pw, lf.y, lf.size, false,
+                        isBorderlessStyle() ? styleMutColor() : themeColor(0xFF5A5D64, lightTheme));
+                field(c, "lane", lane, isBorderlessStyle() ? stylePriColor() : 0);
             }
         }
     }
@@ -3435,6 +3644,168 @@ public final class HudRenderer {
         }
     }
 
+    private void drawTrafficStopBar3d(Canvas c, float[] m, float vx, float vy, float vw, float vh,
+                                      float curve, HudState s, boolean hasLead) {
+        if (tlAlpha <= 0.02f || tlDisplayState != HudState.TL_RED) return;
+        float stopS = (s.trafficStopDistM >= 5f && s.trafficStopDistM <= 55f) ? s.trafficStopDistM : 22f;
+        if (hasLead) {
+            stopS = Math.min(stopS, Math.max(5f, smoothLeadDist - 2.2f));
+        }
+        if (stopS < 4.5f) return;
+        float cxStop = dynPathCenterX(stopS, curve);
+        float yawStop = dynPathYawRad(stopS, curve);
+        float fx = (float) Math.sin(yawStop), fz = -(float) Math.cos(yawStop);
+        float rx = (float) Math.cos(yawStop), rz = (float) Math.sin(yawStop);
+        float halfLat = 1.78f;
+
+        path.reset();
+        float glowHw = 0.72f;
+        if (clipAddQuad(path, m, vx, vy, vw, vh,
+                cxStop - rx * halfLat - fx * glowHw, 0.011f, -stopS - rz * halfLat - fz * glowHw,
+                cxStop + rx * halfLat - fx * glowHw, 0.011f, -stopS + rz * halfLat - fz * glowHw,
+                cxStop + rx * halfLat + fx * glowHw, 0.011f, -stopS + rz * halfLat + fz * glowHw,
+                cxStop - rx * halfLat + fx * glowHw, 0.011f, -stopS - rz * halfLat + fz * glowHw)) {
+            int washA = Math.max(0, Math.min(255, Math.round(78f * tlAlpha)));
+            pFill.setShader(null);
+            pFill.setColor((washA << 24) | 0xFF3B30);
+            c.drawPath(path, pFill);
+        }
+
+        path.reset();
+        float barHw = 0.28f;
+        if (clipAddQuad(path, m, vx, vy, vw, vh,
+                cxStop - rx * halfLat - fx * barHw, 0.013f, -stopS - rz * halfLat - fz * barHw,
+                cxStop + rx * halfLat - fx * barHw, 0.013f, -stopS + rz * halfLat - fz * barHw,
+                cxStop + rx * halfLat + fx * barHw, 0.013f, -stopS + rz * halfLat + fz * barHw,
+                cxStop - rx * halfLat + fx * barHw, 0.013f, -stopS - rz * halfLat + fz * barHw)) {
+            int barA = Math.max(0, Math.min(255, Math.round(230f * tlAlpha)));
+            pFill.setShader(null);
+            pFill.setColor((barA << 24) | 0xFF453A);
+            c.drawPath(path, pFill);
+        }
+    }
+
+    private void drawTrafficLightSign(Canvas c, HudState s, float[] vz) {
+        int st = tlDisplayState;
+        if (st == HudState.TL_OFF) return;
+        float bw = 124f, bh = 46f;
+        float cx = vz[0] + vz[2] * 0.50f;
+        if (lastTbtActive) {
+            cx = Math.max(355f, Math.min(cx, lastTbtX0 - bw * 0.5f - 16f));
+        }
+        float x0 = cx - bw * 0.5f;
+        float y0 = vz[1] + 36f;
+        float r = 13.5f, gap = 35f;
+        float cy = y0 + bh * 0.5f;
+        float a = tlAlpha;
+        long nowMs = System.currentTimeMillis();
+        boolean stopping = s.isTrafficStopping(nowMs);
+        float pulse = stopping ? (0.84f + 0.16f * (float) Math.sin(tlPulseSec * 5.2f)) : 1f;
+
+        int housingRgb = isBorderlessStyle() ? blendRgb(styleBgColor() & 0x00FFFFFF, 0x111319, 0.72f) : 0x111319;
+        int housingBg = withAlpha(lightTheme ? 0x181C24 : housingRgb, 0.92f * a);
+        int rimRgb = (st == HudState.TL_RED) ? 0xFF3B30
+                : ((st == HudState.TL_GREEN || st == HudState.TL_LEFT) ? 0x22C55E : 0x525866);
+        if (isBorderlessStyle()) {
+            rimRgb = blendRgb(rimRgb, styleAccentColor() & 0x00FFFFFF, 0.14f);
+        }
+        roundRect(c, x0, y0, x0 + bw, y0 + bh, bh * 0.5f, housingBg);
+        pStroke.setStrokeWidth(1.8f);
+        pStroke.setColor(withAlpha(rimRgb, (stopping ? 0.85f : 0.54f) * a * pulse));
+        rf.set(x0, y0, x0 + bw, y0 + bh);
+        c.drawRoundRect(rf, bh * 0.5f, bh * 0.5f, pStroke);
+
+        float[] lx = {cx - gap, cx, cx + gap};
+        pFill.setShader(null);
+        int offCol = withAlpha(0x282C36, 0.90f * a);
+        for (int i = 0; i < 3; i++) {
+            pFill.setColor(offCol);
+            rf.set(lx[i] - r, cy - r, lx[i] + r, cy + r);
+            c.drawOval(rf, pFill);
+        }
+
+        if (st == HudState.TL_RED || st == HudState.TL_LEFT) {
+            float ra = (st == HudState.TL_RED) ? a * pulse : (0.72f * a);
+            softGlow(c, lx[0], cy, r * 2.4f, 0xFF3B30, 0.42f * ra, !lightTheme);
+            pFill.setShader(null);
+            pFill.setColor(withAlpha(0xFF3B30, ra));
+            rf.set(lx[0] - r, cy - r, lx[0] + r, cy + r);
+            c.drawOval(rf, pFill);
+            pFill.setColor(withAlpha(0xFFA8A2, 0.55f * ra));
+            rf.set(lx[0] - r * 0.52f, cy - r * 0.52f, lx[0] + r * 0.12f, cy + r * 0.12f);
+            c.drawOval(rf, pFill);
+        }
+
+        if (st == HudState.TL_LEFT) {
+            softGlow(c, lx[1], cy, r * 2.4f, 0x22C55E, 0.40f * a, !lightTheme);
+            pFill.setShader(null);
+            pFill.setColor(withAlpha(0x16A34A, 0.96f * a));
+            rf.set(lx[1] - r, cy - r, lx[1] + r, cy + r);
+            c.drawOval(rf, pFill);
+            float aw = r * 0.52f;
+            pIcon.setColor(withAlpha(0xECFDF5, a));
+            pIcon.setStrokeWidth(2.6f);
+            path.reset();
+            path.moveTo(lx[1] + aw, cy);
+            path.lineTo(lx[1] - aw, cy);
+            path.moveTo(lx[1] - aw * 0.15f, cy - aw * 0.72f);
+            path.lineTo(lx[1] - aw, cy);
+            path.lineTo(lx[1] - aw * 0.15f, cy + aw * 0.72f);
+            c.drawPath(path, pIcon);
+        }
+
+        if (st == HudState.TL_GREEN) {
+            softGlow(c, lx[2], cy, r * 2.5f, 0x22C55E, 0.44f * a, !lightTheme);
+            pFill.setShader(null);
+            pFill.setColor(withAlpha(0x22C55E, a));
+            rf.set(lx[2] - r, cy - r, lx[2] + r, cy + r);
+            c.drawOval(rf, pFill);
+            pFill.setColor(withAlpha(0xB8F7CE, 0.55f * a));
+            rf.set(lx[2] - r * 0.52f, cy - r * 0.52f, lx[2] + r * 0.12f, cy + r * 0.12f);
+            c.drawOval(rf, pFill);
+        }
+
+        boolean hasDist = (st == HudState.TL_RED)
+                && (s.longXState == HudState.XSTATE_E2E_STOP || s.longXState == HudState.XSTATE_E2E_STOP_PREPARE)
+                && s.trafficStopDistM >= 2f && s.trafficStopDistM < 99f;
+        if (hasDist) {
+            String pfx = "정지 ";
+            String distStr = Math.round(s.trafficStopDistM) + "m";
+            float pw1 = measure(pfx, 17f, true);
+            float pw2 = measure(distStr, 22f, true);
+            float totW = pw1 + pw2;
+            float pillW = totW + 24f;
+            float py = y0 + bh + 7f;
+            float ph = 31f;
+            roundRect(c, cx - pillW * 0.5f, py, cx + pillW * 0.5f, py + ph, ph * 0.5f, withAlpha(0x111319, 0.88f * a));
+            float tx = cx - totW * 0.5f;
+            float baseY = py + ph * 0.74f;
+            text(c, pfx, tx, baseY, 17f, true, withAlpha(0xFCA5A5, a));
+            text(c, distStr, tx + pw1, baseY, 22f, true, withAlpha(0xFFFFFF, a));
+        } else {
+            String label;
+            if (st == HudState.TL_RED) {
+                if (s.longXState == HudState.XSTATE_E2E_STOPPED) label = "신호 대기";
+                else if (s.longXState == HudState.XSTATE_E2E_STOP || s.longXState == HudState.XSTATE_E2E_STOP_PREPARE) {
+                    label = "정지 감속";
+                } else {
+                    label = "적색 신호";
+                }
+            } else if (st == HudState.TL_LEFT) {
+                label = "좌회전 신호";
+            } else {
+                label = tlGreenBoostSec > 0f ? "출발 신호" : "녹색 신호";
+            }
+            float lw = measure(label, 17f, true);
+            float px = lw + 24f;
+            float py = y0 + bh + 7f;
+            float ph = 27f;
+            roundRect(c, cx - px * 0.5f, py, cx + px * 0.5f, py + ph, ph * 0.5f, withAlpha(0x111319, 0.86f * a));
+            int txtRgb = (st == HudState.TL_RED) ? 0xFCA5A5 : 0x86EFAC;
+            text(c, label, cx - lw * 0.5f, py + ph * 0.73f, 17f, true, withAlpha(txtRgb, a));
+        }
+    }
+
     private void drawTbt(Canvas c, HudState s, float[] vz) {
         float[] tr = curL.rect("tbt");
         Field roadF = curL.fields.get("navRoad");
@@ -3463,15 +3834,21 @@ public final class HudRenderer {
         lastTbtX1 = x1;
         lastTbtY1 = y0 + h;
         float rr = tr.length > 4 ? tr[4] : 24f;
-        roundRect(c, x0, y0, x1, y0 + h, rr, lightTheme ? 0xEBFFFFFF : 0xDB0E0F12);
-        pStroke.setStrokeWidth(2f);
-        pStroke.setColor(lightTheme ? 0xFFCBD2DF : 0xFF2A2C31);
-        rf.set(x0, y0, x1, y0 + h);
-        c.drawRoundRect(rf, rr, rr, pStroke);
+        if (!isBorderlessStyle()) {
+            roundRect(c, x0, y0, x1, y0 + h, rr, lightTheme ? 0xEBFFFFFF : 0xDB0E0F12);
+            pStroke.setStrokeWidth(2f);
+            pStroke.setColor(lightTheme ? 0xFFCBD2DF : 0xFF2A2C31);
+            rf.set(x0, y0, x1, y0 + h);
+            c.drawRoundRect(rf, rr, rr, pStroke);
+        }
 
         float ix = x0 + pad + icon / 2f, iy = y0 + h / 2f, u = icon / 2f;
-        int fgPrimary = themeColor(0xFFF5F5F7, lightTheme), fgSec = themeColor(0xFF8E9099, lightTheme);
-        drawTbtIcon(c, s.resolveTbtTurnKind(), ix, iy, u, fgPrimary);
+        int fgPrimary = isBorderlessStyle() ? stylePriColor() : themeColor(0xFFF5F5F7, lightTheme);
+        int fgSec = isBorderlessStyle() ? styleMutColor() : themeColor(0xFF8E9099, lightTheme);
+        int iconCol = isBorderlessStyle()
+                ? withAlpha(styleAccentColor() & 0x00FFFFFF, 0.72f + 0.28f * (float) Math.sin(camSimTimeSec * 2.8f))
+                : fgPrimary;
+        drawTbtIcon(c, s.resolveTbtTurnKind(), ix, iy, u, iconCol);
 
         float tx = ix + icon / 2f + pad * 0.8f;
         float base1 = y0 + h * 0.52f, base2 = y0 + h * 0.84f;
@@ -3598,17 +3975,20 @@ public final class HudRenderer {
         float[] tr = curL.rect("tpms");
         Float ts = curL.sizes.get("tpms");
         if (tr == null || ts == null || vz == null) return;
-        float w = tr[2], h = tr[3], x0 = tr[0], y0 = top ? vz[1] + 20f : tr[1], rad = tr.length > 4 ? tr[4] : 20f;
-        roundRect(c, x0, y0, x0 + w, y0 + h, rad, lightTheme ? 0xEBFFFFFF : 0xDB0E0F12);
-        pStroke.setStrokeWidth(forceParkView ? 2.4f : 2f);
-        pStroke.setColor(forceParkView
-                ? (lightTheme ? 0xFF2563EB : 0xFF4F7FFF)
-                : (lightTheme ? 0xFFCBD2DF : 0xFF2A2C31));
-        rf.set(x0, y0, x0 + w, y0 + h);
-        c.drawRoundRect(rf, rad, rad, pStroke);
+        float w = tr[2], h = tr[3];
+        float x0 = tr[0], y0 = top ? vz[1] + 20f : tr[1], rad = tr.length > 4 ? tr[4] : 20f;
+        if (!isBorderlessStyle() || forceParkView) {
+            roundRect(c, x0, y0, x0 + w, y0 + h, rad, lightTheme ? 0xEBFFFFFF : 0xDB0E0F12);
+            pStroke.setStrokeWidth(forceParkView ? 2.4f : 2f);
+            pStroke.setColor(forceParkView
+                    ? (lightTheme ? 0xFF2563EB : 0xFF4F7FFF)
+                    : (lightTheme ? 0xFFCBD2DF : 0xFF2A2C31));
+            rf.set(x0, y0, x0 + w, y0 + h);
+            c.drawRoundRect(rf, rad, rad, pStroke);
+        }
 
         float size = ts, cx = x0 + w / 2f, carW = size * 0.95f, carH = h * 0.5f, carTop = y0 + h * 0.12f;
-        pStroke.setColor(lightTheme ? 0xFF646C7E : 0xFF8E9099);
+        pStroke.setColor(isBorderlessStyle() ? styleMutColor() : (lightTheme ? 0xFF646C7E : 0xFF8E9099));
         pStroke.setStrokeWidth(2.4f);
         rf.set(cx - carW / 2f, carTop, cx + carW / 2f, carTop + carH);
         c.drawRoundRect(rf, carW * 0.42f, carW * 0.42f, pStroke);
@@ -3619,7 +3999,10 @@ public final class HudRenderer {
             boolean warn = psi[i] > 0f && psi[i] < 31f;
             float tw = measure(t, size, true);
             float x = (i % 2 == 0) ? cx - carW / 2f - gap - tw : cx + carW / 2f + gap;
-            text(c, t, x, i < 2 ? row1 : row2, size, true, themeColor(warn ? 0xFFF5A623 : 0xFFF5F5F7, lightTheme));
+            int valCol = isBorderlessStyle()
+                    ? (warn ? themeColor(0xFFF5A623, lightTheme) : stylePriColor())
+                    : themeColor(warn ? 0xFFF5A623 : 0xFFF5F5F7, lightTheme);
+            text(c, t, x, i < 2 ? row1 : row2, size, true, valCol);
         }
         if (forceParkView) {
             String lbl = "psi · P고정";
@@ -3628,7 +4011,8 @@ public final class HudRenderer {
                     lightTheme ? 0xFF2563EB : 0xFF6E95FF);
         } else {
             float pw = measure("psi", size * 0.36f, false);
-            text(c, "psi", cx - pw / 2f, y0 + h - size * 0.3f, size * 0.36f, false, themeColor(0xFF5A5D64, lightTheme));
+            text(c, "psi", cx - pw / 2f, y0 + h - size * 0.3f, size * 0.36f, false,
+                    isBorderlessStyle() ? styleDimColor() : themeColor(0xFF5A5D64, lightTheme));
         }
     }
 
@@ -3746,34 +4130,128 @@ public final class HudRenderer {
         }
     }
 
-    private boolean mediaFadeLight = false;
-    private float mediaFadeX = -1f, mediaFadeY = -1f, mediaFadeW = -1f, mediaFadeH = -1f;
-    private LinearGradient mediaFadeL, mediaFadeR, mediaFadeT, mediaFadeB;
-    private RadialGradient mediaFadeCorner;
+    private Bitmap demoAlbumArt = null;
+    private boolean demoAlbumArtTried = false;
 
-    private void ensureMediaFadeShaders(float x, float y, float w, float h, boolean light) {
-        if (mediaFadeL != null && mediaFadeLight == light
-                && mediaFadeX == x && mediaFadeY == y
-                && mediaFadeW == w && mediaFadeH == h) {
-            return;
+    public Bitmap getDemoAlbumArt() {
+        if (!demoAlbumArtTried) {
+            demoAlbumArtTried = true;
+            demoAlbumArt = loadAssetBitmap("demo_album_art.jpg");
         }
-        mediaFadeLight = light;
-        mediaFadeX = x;
-        mediaFadeY = y;
-        mediaFadeW = w;
-        mediaFadeH = h;
-        int bgRgb = light ? 0x00FFFFFF : 0x0017181B;
-        float[] edgePos = {0f, 0.22f, 0.48f, 0.74f, 1f};
-        int[] edgeCols = {0xFF000000 | bgRgb, 0xCC000000 | bgRgb, 0x6B000000 | bgRgb, 0x1F000000 | bgRgb, bgRgb};
-        mediaFadeL = new LinearGradient(x, 0f, x + 64f, 0f, edgeCols, edgePos, Shader.TileMode.CLAMP);
-        mediaFadeR = new LinearGradient(x + w, 0f, x + w - 64f, 0f, edgeCols, edgePos, Shader.TileMode.CLAMP);
-        mediaFadeT = new LinearGradient(0f, y, 0f, y + 60f, edgeCols, edgePos, Shader.TileMode.CLAMP);
-        mediaFadeB = new LinearGradient(0f, y + h, 0f, y + h - 72f, edgeCols, edgePos, Shader.TileMode.CLAMP);
-        float[] radPos = {0f, 0.58f, 0.76f, 0.90f, 1f};
-        int[] radCols = {bgRgb, bgRgb, 0x38000000 | bgRgb, 0xB8000000 | bgRgb, 0xFF000000 | bgRgb};
-        mediaFadeCorner = new RadialGradient(
-                x + w * 0.5f, y + h * 0.5f, Math.max(w, h) * 0.54f,
-                radCols, radPos, Shader.TileMode.CLAMP);
+        return demoAlbumArt;
+    }
+
+    private void drawRoundedAlbumArt(Canvas c, Bitmap bmp, float artX, float artY, float artW, float artH, float clipRad, float alpha) {
+        if (alpha <= 0.01f) return;
+        float[] ar = curL != null ? curL.rect("art") : null;
+        int a = Math.max(0, Math.min(255, Math.round(alpha * 255f)));
+        pArtBmp.setAlpha(a);
+        int sc = c.save();
+        path.reset();
+        rf.set(artX, artY, artX + artW, artY + artH);
+        path.addRoundRect(rf, clipRad, clipRad, Path.Direction.CW);
+        c.clipPath(path);
+        if (bmp != null) {
+            int bw = bmp.getWidth(), bh = bmp.getHeight();
+            if (bw > 0 && bh > 0) {
+                int side = Math.min(bw, bh);
+                int sx = (bw - side) / 2, sy = (bh - side) / 2;
+                rs.set(sx, sy, sx + side, sy + side);
+                c.drawBitmap(bmp, rs, rf, pArtBmp);
+            }
+        } else if (curBase != null && ar != null) {
+            rs.set(Math.round(ar[0]) + 4, Math.round(ar[1]) + 4,
+                    Math.round(ar[0] + ar[2]) - 4, Math.round(ar[1] + ar[3]) - 4);
+            c.drawBitmap(curBase, rs, rf, pArtBmp);
+        }
+        c.restoreToCount(sc);
+    }
+
+    private static int mulColorAlpha(int argb, float factor) {
+        int baseA = (argb >>> 24) & 0xFF;
+        if (baseA == 0) baseA = 255;
+        int a = Math.max(0, Math.min(255, Math.round(baseA * factor)));
+        return (argb & 0x00FFFFFF) | (a << 24);
+    }
+
+    private void drawMediaCenteredText(Canvas c, String msg, float cx, float y, float size, boolean bold, float maxW, int color) {
+        if (msg == null || msg.isEmpty() || ((color >>> 24) & 0xFF) <= 2) return;
+        String fitted = fit(msg, size, bold, maxW);
+        text(c, fitted, cx - measure(fitted, size, bold) * 0.5f, y, size, bold, color);
+    }
+
+    private void drawAnimatedMediaContent(
+            Canvas c, HudState s, float centerX, float innerW,
+            float artX, float artY, float artW, float artH, float clipRad,
+            float srcY, float srcSize, int srcCol,
+            float titleY, float titleSize, int titleCol,
+            float artistY, float artistSize, int artistCol) {
+        boolean real = s.mediaTitle != null && !s.mediaTitle.isEmpty() && !"미디어 재생 대기 중".equals(s.mediaTitle);
+        String src = s.mediaSource != null ? s.mediaSource : "";
+        String title = real ? s.mediaTitle : "미디어 재생 대기 중";
+        String sub = "";
+        if (real) {
+            sub = s.mediaArtist != null ? s.mediaArtist : "";
+            if (s.mediaAlbum != null && !s.mediaAlbum.isEmpty() && !s.mediaAlbum.equals(s.mediaArtist)) {
+                sub = sub.isEmpty() ? s.mediaAlbum : (sub + " · " + s.mediaAlbum);
+            }
+        }
+        Bitmap curBmp = s.albumArt != null ? s.albumArt : curTrackArt;
+
+        int clipSc = c.save();
+        c.clipRect(centerX - innerW * 0.5f - 18f, 0f, centerX + innerW * 0.5f + 18f, 540f);
+        if (trackTransP >= 0.999f) {
+            drawRoundedAlbumArt(c, curBmp, artX, artY, artW, artH, clipRad, 1f);
+            drawMediaCenteredText(c, src, centerX, srcY, srcSize, false, innerW, srcCol);
+            drawMediaCenteredText(c, title, centerX, titleY, titleSize, true, innerW, titleCol);
+            drawMediaCenteredText(c, sub, centerX, artistY, artistSize, false, innerW, artistCol);
+        } else {
+            float p = Math.max(0f, Math.min(1f, trackTransP));
+            float ep = 1f - (1f - p) * (1f - p) * (1f - p);
+            float artCx = artX + artW * 0.5f;
+            float artCy = artY + artH * 0.5f;
+
+            // Outgoing cover slides left & shrinks slightly while fading out
+            float outA = Math.max(0f, 1f - ep * 1.35f);
+            if (outA > 0.01f) {
+                float outScale = 1f - 0.10f * ep;
+                float ow = artW * outScale, oh = artH * outScale;
+                float ox = artCx - 72f * ep - ow * 0.5f;
+                float oy = artCy - oh * 0.5f;
+                drawRoundedAlbumArt(c, prevTrackArt, ox, oy, ow, oh, clipRad * outScale, outA);
+            }
+
+            // Incoming cover glides in from right with subtle scale settle
+            float inA = Math.min(1f, ep * 1.15f);
+            float inScale = 0.90f + 0.10f * ep;
+            float iw = artW * inScale, ih = artH * inScale;
+            float ix = artCx + 72f * (1f - ep) - iw * 0.5f;
+            float iy = artCy - ih * 0.5f;
+            drawRoundedAlbumArt(c, curBmp, ix, iy, iw, ih, clipRad * inScale, inA);
+
+            drawMediaCenteredText(c, src, centerX, srcY, srcSize, false, innerW, srcCol);
+
+            // Outgoing title/artist fade out early
+            float tOutP = Math.min(1f, p / 0.42f);
+            float tOutA = Math.max(0f, 1f - tOutP);
+            if (tOutA > 0.01f) {
+                float tOutDx = -42f * tOutP;
+                drawMediaCenteredText(c, prevTrackTitle, centerX + tOutDx, titleY, titleSize, true, innerW, mulColorAlpha(titleCol, tOutA));
+                drawMediaCenteredText(c, prevTrackSub, centerX + tOutDx, artistY, artistSize, false, innerW, mulColorAlpha(artistCol, tOutA));
+            }
+
+            // Incoming title & artist stagger in cleanly
+            float tp = Math.max(0f, Math.min(1f, (p - 0.10f) / 0.72f));
+            float etp = 1f - (1f - tp) * (1f - tp) * (1f - tp);
+            float tInDx = 46f * (1f - etp);
+            drawMediaCenteredText(c, title, centerX + tInDx, titleY, titleSize, true, innerW, mulColorAlpha(titleCol, etp));
+
+            float ap = Math.max(0f, Math.min(1f, (p - 0.18f) / 0.82f));
+            float eap = 1f - (1f - ap) * (1f - ap) * (1f - ap);
+            float aInDx = 46f * (1f - eap);
+            drawMediaCenteredText(c, sub, centerX + aInDx, artistY, artistSize, false, innerW, mulColorAlpha(artistCol, eap));
+        }
+        c.restoreToCount(clipSc);
     }
 
     private void drawMedia(Canvas c, HudState s) {
@@ -3789,50 +4267,693 @@ public final class HudRenderer {
             c.drawRect(ar[0] - 2f, ar[1] - 2f, ar[0] + ar[2] + 2f, ar[1] + ar[3] + 2f, pFill);
         }
 
-        float artW = 336f, artH = 336f;
+        float artW = 304f, artH = 304f;
         float artX = centerX - artW * 0.5f;
-        float artY = 28f;
-        if (s.albumArt != null) {
-            int bw = s.albumArt.getWidth(), bh = s.albumArt.getHeight();
-            if (bw > 0 && bh > 0) {
-                int side = Math.min(bw, bh);
-                int sx = (bw - side) / 2, sy = (bh - side) / 2;
-                rs.set(sx, sy, sx + side, sy + side);
-                rf.set(artX, artY, artX + artW, artY + artH);
-                c.drawBitmap(s.albumArt, rs, rf, pBmp);
-            }
-        } else if (curBase != null && ar != null) {
-            rs.set(Math.round(ar[0]) + 4, Math.round(ar[1]) + 4,
-                    Math.round(ar[0] + ar[2]) - 4, Math.round(ar[1] + ar[3]) - 4);
-            rf.set(artX, artY, artX + artW, artY + artH);
-            c.drawBitmap(curBase, rs, rf, pBmp);
-        }
+        float artY = 44f;
+        Field sf = curL.fields.get("src"), tf = curL.fields.get("title"), af = curL.fields.get("artist");
+        float srcY = sf != null ? sf.y : 394f, srcSz = sf != null ? sf.size : 19f;
+        int srcCol = sf != null ? themeColor(sf.color, lightTheme) : themeColor(0xFF707580, lightTheme);
+        float titleY = tf != null ? tf.y : 444f, titleSz = tf != null ? tf.size : 40f;
+        int titleCol = tf != null ? themeColor(tf.color, lightTheme) : themeColor(0xFFF5F5F7, lightTheme);
+        float artTextY = af != null ? af.y : 488f, artTextSz = af != null ? af.size : 25f;
+        int artTextCol = af != null ? themeColor(af.color, lightTheme) : themeColor(0xFF9EA4B0, lightTheme);
 
-        ensureMediaFadeShaders(artX, artY, artW, artH, lightTheme);
-        pFill.setShader(mediaFadeL);
-        c.drawRect(artX - 2f, artY - 2f, artX + 64f, artY + artH + 2f, pFill);
-        pFill.setShader(mediaFadeR);
-        c.drawRect(artX + artW - 64f, artY - 2f, artX + artW + 2f, artY + artH + 2f, pFill);
-        pFill.setShader(mediaFadeT);
-        c.drawRect(artX - 2f, artY - 2f, artX + artW + 2f, artY + 60f, pFill);
-        pFill.setShader(mediaFadeB);
-        c.drawRect(artX - 2f, artY + artH - 72f, artX + artW + 2f, artY + artH + 2f, pFill);
-        pFill.setShader(mediaFadeCorner);
-        c.drawRect(artX - 2f, artY - 2f, artX + artW + 2f, artY + artH + 2f, pFill);
-        pFill.setShader(null);
+        drawAnimatedMediaContent(c, s, centerX, innerW, artX, artY, artW, artH, 18f,
+                srcY, srcSz, srcCol, titleY, titleSz, titleCol, artTextY, artTextSz, artTextCol);
 
         boolean real = s.mediaTitle != null && !s.mediaTitle.isEmpty() && !"미디어 재생 대기 중".equals(s.mediaTitle);
-        fieldCentered(c, "src", s.mediaSource, centerX, innerW, 0);
-        fieldCentered(c, "title", real ? s.mediaTitle : "미디어 재생 대기 중", centerX, innerW, 0);
-        String sub = s.mediaArtist != null ? s.mediaArtist : "";
-        if (s.mediaAlbum != null && !s.mediaAlbum.isEmpty() && !s.mediaAlbum.equals(s.mediaArtist)) {
-            sub = sub.isEmpty() ? s.mediaAlbum : (sub + " · " + s.mediaAlbum);
-        }
-        fieldCentered(c, "artist", real ? sub : "", centerX, innerW, 0);
         int pos = real ? Math.max(0, s.mediaPosSec) : 0, dur = real ? Math.max(0, s.mediaDurSec) : 0;
         if (pr != null && dur > 0) barFill(c, pr, pr[0], pr[0] + pr[2] * Math.min(1f, pos / (float) dur), themeColor(0xFFF5F5F7, lightTheme));
         field(c, "pos", (pos / 60) + ":" + String.format(Locale.US, "%02d", pos % 60), 0);
         field(c, "dur", dur > 0 ? ("-" + ((dur - pos) / 60) + ":" + String.format(Locale.US, "%02d", Math.max(0, dur - pos) % 60)) : "--:--", 0);
+    }
+
+    // ---- 8 Borderless Animated HUD Themes (A ~ H) ----
+
+    private int styleBgColor() {
+        switch (hudStyle) {
+            case HudState.STYLE_OBSIDIAN:  return lightTheme ? 0xFFEFECE6 : 0xFF0A0B0E;
+            case HudState.STYLE_TAYCAN:    return lightTheme ? 0xFFE6ECF4 : 0xFF07090E;
+            case HudState.STYLE_AURORA:    return lightTheme ? 0xFFEDF1F6 : 0xFF0C1016;
+            case HudState.STYLE_OLED_GOLD: return lightTheme ? 0xFFF2F4F7 : 0xFF000000;
+            case HudState.STYLE_N_PIXEL:   return lightTheme ? 0xFFE7EEF7 : 0xFF07090F;
+            case HudState.STYLE_AVIATION:  return lightTheme ? 0xFFE4F0EA : 0xFF040907;
+            case HudState.STYLE_RETRO_VFD: return lightTheme ? 0xFFECE8F6 : 0xFF07050D;
+            case HudState.STYLE_CHRONO:    return lightTheme ? 0xFFEDF0F5 : 0xFF080A10;
+            default: return lightTheme ? 0xFFE2E6EE : 0xFF000000;
+        }
+    }
+
+    private int stylePriColor() {
+        switch (hudStyle) {
+            case HudState.STYLE_OBSIDIAN:  return lightTheme ? 0xFF1C1814 : 0xFFF6F3EE;
+            case HudState.STYLE_TAYCAN:    return lightTheme ? 0xFF0D1524 : 0xFFF3F8FF;
+            case HudState.STYLE_AURORA:    return lightTheme ? 0xFF0F172A : 0xFFF4F7FA;
+            case HudState.STYLE_OLED_GOLD: return lightTheme ? 0xFF111214 : 0xFFF7F7F7;
+            case HudState.STYLE_N_PIXEL:   return lightTheme ? 0xFF0F172A : 0xFFF4F8FF;
+            case HudState.STYLE_AVIATION:  return lightTheme ? 0xFF0A2218 : 0xFFECFFF6;
+            case HudState.STYLE_RETRO_VFD: return lightTheme ? 0xFF18142C : 0xFFF4F8FF;
+            case HudState.STYLE_CHRONO:    return lightTheme ? 0xFF121722 : 0xFFF3F5F8;
+            default: return themeColor(0xFFF5F5F7, lightTheme);
+        }
+    }
+
+    private int styleMutColor() {
+        switch (hudStyle) {
+            case HudState.STYLE_OBSIDIAN:  return lightTheme ? 0xFF6B6156 : 0xFFA39A8E;
+            case HudState.STYLE_TAYCAN:    return lightTheme ? 0xFF4B5D7A : 0xFF7C90AD;
+            case HudState.STYLE_AURORA:    return lightTheme ? 0xFF526073 : 0xFF8D9AA8;
+            case HudState.STYLE_OLED_GOLD: return lightTheme ? 0xFF4D525B : 0xFF9498A0;
+            case HudState.STYLE_N_PIXEL:   return lightTheme ? 0xFF4B5B73 : 0xFF8896AC;
+            case HudState.STYLE_AVIATION:  return lightTheme ? 0xFF3D6B57 : 0xFF6FA991;
+            case HudState.STYLE_RETRO_VFD: return lightTheme ? 0xFF5B5580 : 0xFF8D89B0;
+            case HudState.STYLE_CHRONO:    return lightTheme ? 0xFF535C6E : 0xFF949CAB;
+            default: return themeColor(0xFF8E9099, lightTheme);
+        }
+    }
+
+    private int styleDimColor() {
+        switch (hudStyle) {
+            case HudState.STYLE_OBSIDIAN:  return lightTheme ? 0xFF9A8F83 : 0xFF686259;
+            case HudState.STYLE_TAYCAN:    return lightTheme ? 0xFF7F8FA8 : 0xFF46546A;
+            case HudState.STYLE_AURORA:    return lightTheme ? 0xFF8492A6 : 0xFF556170;
+            case HudState.STYLE_OLED_GOLD: return lightTheme ? 0xFF7C828D : 0xFF545861;
+            case HudState.STYLE_N_PIXEL:   return lightTheme ? 0xFF7C8CA3 : 0xFF4D5B70;
+            case HudState.STYLE_AVIATION:  return lightTheme ? 0xFF6C9482 : 0xFF3D6654;
+            case HudState.STYLE_RETRO_VFD: return lightTheme ? 0xFF8882A8 : 0xFF555175;
+            case HudState.STYLE_CHRONO:    return lightTheme ? 0xFF848E9F : 0xFF58606E;
+            default: return themeColor(0xFF5A5D64, lightTheme);
+        }
+    }
+
+    private int styleTrkColor() {
+        switch (hudStyle) {
+            case HudState.STYLE_OBSIDIAN:  return lightTheme ? 0xFFDCD5C9 : 0xFF252321;
+            case HudState.STYLE_TAYCAN:    return lightTheme ? 0xFFCCD7E6 : 0xFF192230;
+            case HudState.STYLE_AURORA:    return lightTheme ? 0xFFD5DEE9 : 0xFF232D3A;
+            case HudState.STYLE_OLED_GOLD: return lightTheme ? 0xFFD5D9E0 : 0xFF1F2126;
+            case HudState.STYLE_N_PIXEL:   return lightTheme ? 0xFFD0DAE8 : 0xFF1A2230;
+            case HudState.STYLE_AVIATION:  return lightTheme ? 0xFFC6DCD1 : 0xFF132820;
+            case HudState.STYLE_RETRO_VFD: return lightTheme ? 0xFFD8D3EB : 0xFF1D1A30;
+            case HudState.STYLE_CHRONO:    return lightTheme ? 0xFFD5DCE6 : 0xFF202530;
+            default: return lightTheme ? 0xFFDCE1EB : 0xFF2A2C31;
+        }
+    }
+
+    private int styleAccentColor() {
+        switch (hudStyle) {
+            case HudState.STYLE_OBSIDIAN:  return lightTheme ? 0xFF9A6838 : 0xFFD6A77A;
+            case HudState.STYLE_TAYCAN:    return lightTheme ? 0xFF0086C9 : 0xFF00D8FF;
+            case HudState.STYLE_AURORA:    return lightTheme ? 0xFF0284C7 : 0xFF38BDF8;
+            case HudState.STYLE_OLED_GOLD: return lightTheme ? 0xFFD97706 : 0xFFF5A623;
+            case HudState.STYLE_N_PIXEL:   return lightTheme ? 0xFF2563EB : 0xFF6BAEFF;
+            case HudState.STYLE_AVIATION:  return lightTheme ? 0xFF059669 : 0xFF2CF59B;
+            case HudState.STYLE_RETRO_VFD: return lightTheme ? 0xFF0D9488 : 0xFF22F2D2;
+            case HudState.STYLE_CHRONO:    return lightTheme ? 0xFF2563EB : 0xFF6C9BFF;
+            default: return lightTheme ? 0xFF2563EB : 0xFF3E6AE1;
+        }
+    }
+
+    private int styleAccent2Color() {
+        switch (hudStyle) {
+            case HudState.STYLE_OBSIDIAN:  return lightTheme ? 0xFF7D5128 : 0xFFECC8A4;
+            case HudState.STYLE_TAYCAN:    return lightTheme ? 0xFFE11D48 : 0xFFFF2E4C;
+            case HudState.STYLE_AURORA:    return lightTheme ? 0xFF16A34A : 0xFF4ADE80;
+            case HudState.STYLE_OLED_GOLD: return lightTheme ? 0xFF16A34A : 0xFF3DD68C;
+            case HudState.STYLE_N_PIXEL:   return lightTheme ? 0xFFE11D48 : 0xFFFF3B30;
+            case HudState.STYLE_AVIATION:  return lightTheme ? 0xFFD97706 : 0xFFFFB020;
+            case HudState.STYLE_RETRO_VFD: return lightTheme ? 0xFFDB2777 : 0xFFFF4D8D;
+            case HudState.STYLE_CHRONO:    return lightTheme ? 0xFF334155 : 0xFFDCE2EC;
+            default: return lightTheme ? 0xFF1D54D6 : 0xFF6E95FF;
+        }
+    }
+
+    private int styleSpeedColor() {
+        if (hudStyle == HudState.STYLE_AVIATION || hudStyle == HudState.STYLE_RETRO_VFD) {
+            return styleAccentColor();
+        }
+        return stylePriColor();
+    }
+
+    private int vizDissolveBg = 0;
+    private float vizDissolveX0 = -1f, vizDissolveX1 = -1f, vizDissolveY1 = -1f;
+    private LinearGradient vizDissolveL, vizDissolveR, vizDissolveB;
+
+    private void drawVizEdgeDissolve(Canvas c, float[] vz) {
+        int bg = styleBgColor();
+        float x0 = vz[0], y0 = vz[1], x1 = vz[0] + vz[2], y1 = vz[1] + vz[3];
+        if (vizDissolveR == null || vizDissolveBg != bg || vizDissolveX0 != x0 || vizDissolveX1 != x1 || vizDissolveY1 != y1) {
+            vizDissolveBg = bg;
+            vizDissolveX0 = x0;
+            vizDissolveX1 = x1;
+            vizDissolveY1 = y1;
+            int bg0 = bg & 0x00FFFFFF;
+            vizDissolveL = new LinearGradient(x0, 0f, x0 + 36f, 0f,
+                    new int[]{bg, 0x70000000 | bg0, bg0}, new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP);
+            vizDissolveR = new LinearGradient(x1 - 110f, 0f, x1, 0f,
+                    new int[]{bg0, 0x70000000 | bg0, bg}, new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP);
+            vizDissolveB = new LinearGradient(0f, y1 - 54f, 0f, y1,
+                    new int[]{bg0, bg}, new float[]{0f, 1f}, Shader.TileMode.CLAMP);
+        }
+        pFill.setShader(vizDissolveL);
+        c.drawRect(x0, y0, x0 + 36f, y1, pFill);
+        pFill.setShader(vizDissolveR);
+        c.drawRect(x1 - 110f, y0, x1, y1, pFill);
+        pFill.setShader(vizDissolveB);
+        c.drawRect(x0, y1 - 54f, x1, y1, pFill);
+        pFill.setShader(null);
+    }
+
+    private int hvacBridgeTopBg = 0;
+    private boolean hvacBridgeLight = false;
+    private LinearGradient hvacBridgeGrad;
+
+    private void drawHvacSeamBridge(Canvas c, int bg) {
+        if (hvacBridgeGrad == null || hvacBridgeTopBg != bg || hvacBridgeLight != lightTheme) {
+            hvacBridgeTopBg = bg;
+            hvacBridgeLight = lightTheme;
+            int hvacBg = lightTheme ? 0xFFE2E6EE : 0xFF000000;
+            hvacBridgeGrad = new LinearGradient(0f, 586f, 0f, 610f, bg, hvacBg, Shader.TileMode.CLAMP);
+        }
+        pFill.setShader(hvacBridgeGrad);
+        c.drawRect(0f, 586f, HUD_W, 610f, pFill);
+        pFill.setShader(null);
+    }
+
+    private void drawStyleRoadAccents3d(Canvas c, float[] m, float vx, float vy, float vw, float vh, float curve, float sEnd) {
+        if (hudStyle == HudState.STYLE_OLED_GOLD) {
+            int col = withAlpha(stylePriColor() & 0x00FFFFFF, lightTheme ? 0.22f : 0.24f);
+            float period = 10f;
+            float shift = phase % period;
+            for (float s = Math.max(5f, 6f - shift); s < Math.min(72f, sEnd); s += period) {
+                float cx = dynPathCenterX(s, curve);
+                float th = dynPathYawRad(s, curve);
+                float hw = 0.90f;
+                float xL = cx - hw * (float) Math.cos(th), zL = -s - hw * (float) Math.sin(th);
+                float xR = cx + hw * (float) Math.cos(th), zR = -s + hw * (float) Math.sin(th);
+                path.reset();
+                if (clipAddQuad(path, m, vx, vy, vw, vh,
+                        xL, 0.012f, zL, xR, 0.012f, zR,
+                        xR + 0.14f * (float) Math.sin(th), 0.012f, zR - 0.14f,
+                        xL + 0.14f * (float) Math.sin(th), 0.012f, zL - 0.14f)) {
+                    pFill.setShader(null);
+                    pFill.setColor(col);
+                    c.drawPath(path, pFill);
+                }
+            }
+        } else if (hudStyle == HudState.STYLE_N_PIXEL) {
+            int rgb = styleAccentColor() & 0x00FFFFFF;
+            float period = 11f;
+            float animOff = (camSimTimeSec * 8.5f) % period;
+            for (float s = 6f + animOff; s < Math.min(68f, sEnd); s += period) {
+                float alpha = Math.max(0.15f, Math.min(0.85f, 1.0f - (s / 72f)));
+                float sTip = s + 1.5f;
+                float cxB = dynPathCenterX(s, curve), cxT = dynPathCenterX(sTip, curve);
+                float th = dynPathYawRad(s, curve);
+                float hw = 0.62f;
+                float xL = cxB - hw * (float) Math.cos(th), zL = -s - hw * (float) Math.sin(th);
+                float xR = cxB + hw * (float) Math.cos(th), zR = -s + hw * (float) Math.sin(th);
+                path.reset();
+                if (clipAddQuad(path, m, vx, vy, vw, vh,
+                        xL, 0.014f, zL, cxT, 0.014f, -sTip,
+                        xR, 0.014f, zR, cxT, 0.014f, -(sTip - 0.38f))) {
+                    pStroke.setColor(withAlpha(rgb, alpha));
+                    pStroke.setStrokeWidth(3.2f);
+                    c.drawPath(path, pStroke);
+                }
+            }
+        } else if (hudStyle == HudState.STYLE_AVIATION) {
+            int col = withAlpha(styleAccentColor() & 0x00FFFFFF, 0.36f);
+            float hx = vx + vw * 0.56f;
+            float hy = vy + vh * 0.24f + (float) Math.sin(camSimTimeSec * 0.8f) * 4f;
+            for (int k = -2; k <= 2; k++) {
+                float y = hy + k * 24f;
+                float half = (k == 0) ? 92f : 42f;
+                strokeLine(c, hx - half, y, hx - 16f, y, 2f, col);
+                strokeLine(c, hx + 16f, y, hx + half, y, 2f, col);
+            }
+        } else if (hudStyle == HudState.STYLE_TAYCAN) {
+            float rx = vx + vw * 0.55f, ry = vy + vh * 0.77f;
+            rf.set(rx - 122f, ry - 48f, rx + 122f, ry + 48f);
+            float sw = (float) Math.sin(camSimTimeSec * 1.4f) * 16f;
+            pStroke.setColor(withAlpha(styleAccentColor() & 0x00FFFFFF, 0.45f));
+            pStroke.setStrokeWidth(3f);
+            c.drawArc(rf, 24f + sw, 132f, false, pStroke);
+        }
+    }
+
+    private float drawTextRight(Canvas c, String t, float rx, float y, float size, boolean bold, int color) {
+        if (t == null || t.isEmpty()) return 0f;
+        float w = measure(t, size, bold);
+        return text(c, t, rx - w, y, size, bold, color);
+    }
+
+    private void drawStyledPowertrain(Canvas c, HudState s) {
+        final float x0 = 896f, y0 = 16f, w = 480f, h = 576f;
+        final float ix0 = x0 + 32f, ix1 = x0 + w - 32f, iw = w - 64f, cx = x0 + w * 0.5f;
+        boolean ice = lastIceMode;
+        int cPri = stylePriColor(), cMut = styleMutColor(), cDim = styleDimColor(), cTrk = styleTrkColor();
+        int cAcc = styleAccentColor(), cAcc2 = styleAccent2Color();
+
+        double soc = Math.max(0.0, Math.min(100.0, s.socPct));
+        int fp = s.fuelPct >= 0 ? Math.max(0, Math.min(100, s.fuelPct)) : 0;
+        double pctVal = ice ? fp : soc;
+        int dte = ice ? (s.iceDteKm > 0 && s.iceDteKm < 2000 ? s.iceDteKm : 0)
+                      : (s.dteKm > 0 && s.dteKm < 2000 ? s.dteKm : 0);
+        String econTxt = ice ? (s.avgFuelKmL > 0 ? String.format(Locale.US, "%.1f km/L", s.avgFuelKmL) : "-- km/L")
+                             : (s.avgEconKmKwh > 0 ? String.format(Locale.US, "%.1f km/kWh", s.avgEconKmKwh) : "-- km/kWh");
+        String pctStr = ice ? (s.fuelPct >= 0 ? String.valueOf(fp) : "--") : String.format(Locale.US, "%.1f", soc);
+        String dteStr = dte > 0 ? String.valueOf(dte) : "--";
+
+        double kwVal = smoothKw;
+        boolean regen = kwVal < -0.05;
+        int rpm = s.rpm >= 0 ? Math.max(0, Math.round(smoothRpm)) : 0;
+        String pwrLbl = ice ? ((Math.round(smoothSpeed) == 0 && rpm > 0) ? "공회전" : "엔진 회전")
+                            : (regen ? "회생 제동" : (kwVal > 0.05 ? "실시간 출력" : "대기"));
+        String pwrVal = ice ? (s.rpm >= 0 ? String.format(Locale.US, "%,d rpm", rpm) : "-- rpm")
+                            : ((kwVal > 0.05 ? "+" : (regen ? "−" : "")) + String.format(Locale.US, "%.1f kW", Math.abs(kwVal)));
+
+        String k1 = ice ? "냉각수" : "BMS / SOH",
+               v1 = ice ? (s.coolantC > Integer.MIN_VALUE ? (s.coolantC + " °C") : "--")
+                        : String.format(Locale.US, "%.1f · %.1f%%", Math.max(0, s.bmsSocPct), Math.max(0, s.sohPct));
+        String k2 = ice ? "12V 배터리" : "배터리 온도",
+               v2 = ice ? (s.volt12 > 0 ? String.format(Locale.US, "%.1f V", s.volt12) : "--")
+                        : (s.hasBattTemp ? String.format(Locale.US, "%.1f °C", s.battTempC) : "--");
+        String k3 = ice ? "순간 연비" : "셀 최고 / 최저",
+               v3 = ice ? (s.instFuelKmL > 0 ? String.format(Locale.US, "%.1f km/L", s.instFuelKmL) : "--")
+                        : (s.cellMaxV > 0 ? String.format(Locale.US, "%.2f / %.2fV", s.cellMaxV, s.cellMinV) : "--");
+        String k4 = ice ? "적산 거리" : "셀 편차",
+               v4 = ice ? (s.odoKm > 0 ? String.format(Locale.US, "%,d km", Math.round(s.odoKm)) : "--")
+                        : (s.cellDiffMv >= 0 ? (s.cellDiffMv + " mV") : "--");
+
+        switch (hudStyle) {
+            case HudState.STYLE_OBSIDIAN: {
+                text(c, ice ? String.format(Locale.US, "FUEL · 트립 %.1f km", Math.max(0, s.tripKm))
+                            : String.format(Locale.US, "BATTERY · %.1f kWh", Math.max(0, s.remainKwh)),
+                        ix0, y0 + 44f, 18f, false, cMut);
+                drawTextRight(c, econTxt, ix1, y0 + 44f, 18f, true, cAcc2);
+
+                float ar = 152f, acx = cx, acy = y0 + 236f;
+                pStroke.setStrokeWidth(18f);
+                pStroke.setStrokeCap(Paint.Cap.ROUND);
+                pStroke.setColor(cTrk);
+                rf.set(acx - ar, acy - ar, acx + ar, acy + ar);
+                c.drawArc(rf, 180f, 180f, false, pStroke);
+                float sweep = (float) (180.0 * (pctVal / 100.0));
+                pStroke.setColor(cAcc);
+                c.drawArc(rf, 180f, sweep, false, pStroke);
+                double ang = Math.toRadians(180.0 + sweep);
+                float ox = acx + (float) (ar * Math.cos(ang));
+                float oy = acy + (float) (ar * Math.sin(ang));
+                float pulseR = 10f + 2.8f * (float) Math.sin(camSimTimeSec * 2.6f);
+                pFill.setShader(null);
+                pFill.setColor(cAcc2);
+                c.drawCircle(ox, oy, pulseR, pFill);
+                pStroke.setStrokeCap(Paint.Cap.BUTT);
+
+                float sw = measure(pctStr, 78f, true);
+                text(c, pctStr, cx - (sw + 32f) * 0.5f, acy - 14f, 78f, true, cPri);
+                text(c, "%", cx - (sw + 32f) * 0.5f + sw + 6f, acy - 14f, 30f, false, cAcc2);
+                String rngStr = "주행가능 " + dteStr + " km";
+                text(c, rngStr, cx - measure(rngStr, 22f, true) * 0.5f, acy + 22f, 22f, true, cMut);
+
+                drawFourStats(c, ix0, cx + 10f, y0 + 332f, 82f, k1, v1, k2, v2, k3, v3, k4, v4, cMut, cPri);
+
+                text(c, pwrLbl, ix0, y0 + 506f, 19f, false, cMut);
+                drawTextRight(c, pwrVal, ix1, y0 + 506f, 22f, true, regen ? styleColorGreen() : cAcc2);
+                drawSplitPowerBar(c, ix0, y0 + 524f, iw, 10f, ice, kwVal, rpm, cTrk, cAcc, styleColorGreen());
+                break;
+            }
+            case HudState.STYLE_TAYCAN: {
+                text(c, ice ? "ICE TELEMETRY" : "E-POWERTRAIN", ix0, y0 + 42f, 18f, true, cAcc);
+                drawTextRight(c, ice ? String.format(Locale.US, "TRIP %.1f km", Math.max(0, s.tripKm))
+                                     : String.format(Locale.US, "%.1f kWh", Math.max(0, s.remainKwh)),
+                        ix1, y0 + 42f, 18f, false, cMut);
+
+                float rOut = 128f, rIn = 100f, rcx = cx, rcy = y0 + 210f;
+                pStroke.setStrokeCap(Paint.Cap.ROUND);
+                pStroke.setStrokeWidth(16f);
+                pStroke.setColor(cTrk);
+                rf.set(rcx - rOut, rcy - rOut, rcx + rOut, rcy + rOut);
+                c.drawArc(rf, 135f, 270f, false, pStroke);
+                pStroke.setColor(cAcc);
+                c.drawArc(rf, 135f, (float) (270.0 * pctVal / 100.0), false, pStroke);
+
+                pStroke.setStrokeWidth(9f);
+                pStroke.setColor(withAlpha(cAcc2 & 0x00FFFFFF, 0.22f));
+                rf.set(rcx - rIn, rcy - rIn, rcx + rIn, rcy + rIn);
+                c.drawArc(rf, 135f, 270f, false, pStroke);
+                float innerFrac = ice ? Math.min(1f, rpm / 7000f)
+                                      : (float) Math.min(1.0, Math.abs(kwVal) / (regen ? 45.0 : 90.0));
+                pStroke.setColor(regen ? styleColorGreen() : (ice && rpm > 4200 ? cAcc2 : cAcc));
+                c.drawArc(rf, 135f, 270f * Math.max(0.06f, innerFrac), false, pStroke);
+                pStroke.setStrokeCap(Paint.Cap.BUTT);
+
+                float sw = measure(pctStr, 72f, true);
+                text(c, pctStr, cx - (sw + 28f) * 0.5f, rcy + 14f, 72f, true, cPri);
+                text(c, "%", cx - (sw + 28f) * 0.5f + sw + 4f, rcy + 14f, 28f, false, cAcc);
+                String dStr = dteStr + " km";
+                text(c, dStr, cx - measure(dStr, 22f, true) * 0.5f, rcy + 52f, 22f, true, cMut);
+
+                float[] colX = {ix0, ix0 + iw * 0.36f, ix0 + iw * 0.72f};
+                text(c, k1.split(" ")[0], colX[0], y0 + 392f, 16f, false, cMut);
+                text(c, ice ? v1 : String.format(Locale.US, "%.1f%%", Math.max(0, s.bmsSocPct)), colX[0], y0 + 422f, 25f, true, cPri);
+                text(c, k2, colX[1], y0 + 392f, 16f, false, cMut);
+                text(c, v2, colX[1], y0 + 422f, 25f, true, cPri);
+                text(c, k4, colX[2], y0 + 392f, 16f, false, cMut);
+                text(c, v4, colX[2], y0 + 422f, 25f, true, cPri);
+
+                text(c, ice ? "RPM · 7,000 MAX" : "POWER / REGEN", ix0, y0 + 494f, 17f, false, cMut);
+                drawTextRight(c, pwrVal, ix1, y0 + 494f, 22f, true, cAcc);
+                drawSegmentedBar(c, ix0, y0 + 512f, iw, 14f, 16, 4f, ice, kwVal, rpm, cTrk, cAcc, cAcc2, styleColorGreen());
+                break;
+            }
+            case HudState.STYLE_AURORA: {
+                text(c, ice ? String.format(Locale.US, "연료 · 트립 %.1f km", Math.max(0, s.tripKm))
+                            : String.format(Locale.US, "배터리 · 잔여 %.1f kWh", Math.max(0, s.remainKwh)),
+                        ix0, y0 + 46f, 19f, false, cMut);
+                float sw = text(c, pctStr, ix0, y0 + 144f, 86f, true, cPri);
+                text(c, "%", ix0 + sw + 6f, y0 + 144f, 32f, false, cMut);
+                drawTextRight(c, "km", ix1, y0 + 114f, 22f, false, cMut);
+                drawTextRight(c, dteStr, ix1 - 40f, y0 + 114f, 46f, true, cPri);
+                drawTextRight(c, econTxt, ix1, y0 + 148f, 20f, false, cMut);
+
+                int cells = 10;
+                float gap = 8f, cw = (iw - gap * (cells - 1)) / cells;
+                int fullN = (int) Math.floor(pctVal / 10.0);
+                double remPct = pctVal - fullN * 10.0;
+                for (int i = 0; i < cells; i++) {
+                    float cx0 = ix0 + i * (cw + gap);
+                    int col = (i < fullN) ? cAcc2 : ((i == fullN && remPct >= 2.0)
+                            ? withAlpha(cAcc2 & 0x00FFFFFF, 0.45f + 0.45f * (float) Math.sin(camSimTimeSec * 3.0f)) : cTrk);
+                    roundRect(c, cx0, y0 + 178f, cx0 + cw, y0 + 200f, 6f, col);
+                }
+
+                drawFourStats(c, ix0, cx + 10f, y0 + 276f, 96f, k1, v1, k2, v2, k3, v3, k4, v4, cMut, cPri);
+                text(c, pwrLbl, ix0, y0 + 506f, 19f, false, cMut);
+                drawTextRight(c, pwrVal, ix1, y0 + 506f, 22f, true, regen ? cAcc2 : cAcc);
+                drawSplitPowerBar(c, ix0, y0 + 524f, iw, 12f, ice, kwVal, rpm, cTrk, cAcc, cAcc2);
+                break;
+            }
+            case HudState.STYLE_OLED_GOLD: {
+                text(c, ice ? "ICE POWERTRAIN" : "HV BATTERY", ix0, y0 + 44f, 18f, true, cMut);
+                drawTextRight(c, ice ? String.format(Locale.US, "%.1f km", Math.max(0, s.tripKm))
+                                     : String.format(Locale.US, "%.1f kWh", Math.max(0, s.remainKwh)),
+                        ix1, y0 + 44f, 18f, false, cMut);
+                float sw = text(c, pctStr, ix0, y0 + 144f, 84f, true, cPri);
+                text(c, "%", ix0 + sw + 6f, y0 + 144f, 30f, false, cAcc);
+                drawTextRight(c, dteStr + " km", ix1, y0 + 114f, 40f, true, cPri);
+                drawTextRight(c, econTxt, ix1, y0 + 146f, 20f, false, cMut);
+
+                int steps = 20;
+                float gap = 5f, mw = (iw - gap * (steps - 1)) / steps;
+                int lit = Math.max(0, Math.min(steps, (int) Math.round((pctVal / 100.0) * steps)));
+                for (int i = 0; i < steps; i++) {
+                    float mx0 = ix0 + i * (mw + gap);
+                    int col = (i < lit - 1) ? cAcc
+                            : ((i == lit - 1) ? withAlpha(cAcc & 0x00FFFFFF, 0.50f + 0.50f * (float) Math.sin(camSimTimeSec * 3.4f)) : cTrk);
+                    roundRect(c, mx0, y0 + 178f, mx0 + mw, y0 + 194f, 2f, col);
+                }
+                drawFourStats(c, ix0, cx + 10f, y0 + 276f, 96f, k1, v1, k2, v2, k3, v3, k4, v4, cMut, cPri);
+                text(c, ice ? "ENGINE RPM" : "OUTPUT", ix0, y0 + 526f, 19f, false, cMut);
+                drawTextRight(c, pwrVal, ix1, y0 + 526f, 24f, true, cAcc);
+                break;
+            }
+            case HudState.STYLE_N_PIXEL: {
+                text(c, ice ? "N-TELEMETRY" : "PIXEL EV", ix0, y0 + 42f, 18f, true, cAcc);
+                drawTextRight(c, "SPORT ACTIVE", ix1, y0 + 42f, 18f, true, cAcc2);
+                float sw = text(c, pctStr, ix0, y0 + 134f, 82f, true, cPri);
+                text(c, "%", ix0 + sw + 6f, y0 + 134f, 30f, false, cAcc);
+                drawTextRight(c, dteStr + " km", ix1, y0 + 106f, 42f, true, cPri);
+                drawTextRight(c, econTxt, ix1, y0 + 138f, 19f, false, cMut);
+
+                // 2 x 12 Parametric Pixel Grid
+                int cols = 12, rows = 2, lit = (int) Math.round((pctVal / 100.0) * 24.0);
+                float g = 6f, pw = (iw - g * (cols - 1)) / cols, ph = 14f;
+                for (int r = 0; r < rows; r++) {
+                    for (int col = 0; col < cols; col++) {
+                        int idx = r * cols + col;
+                        float px0 = ix0 + col * (pw + g), py0 = y0 + 162f + r * (ph + g);
+                        int clr = (idx < lit - 1) ? cAcc
+                                : ((idx == lit - 1) ? withAlpha(cAcc & 0x00FFFFFF, 0.48f + 0.52f * (float) Math.sin(camSimTimeSec * 3.6f)) : cTrk);
+                        roundRect(c, px0, py0, px0 + pw, py0 + ph, 4f, clr);
+                    }
+                }
+                drawFourStats(c, ix0, cx + 10f, y0 + 270f, 94f, k1, v1, k2, v2, k3, v3, k4, v4, cMut, cPri);
+                text(c, ice ? "N RPM" : "PIXEL OUTPUT", ix0, y0 + 502f, 18f, false, cMut);
+                drawTextRight(c, pwrVal, ix1, y0 + 502f, 22f, true, cAcc);
+                drawSegmentedBar(c, ix0, y0 + 518f, iw, 14f, 12, 5f, ice, kwVal, rpm, cTrk, cAcc, cAcc2, styleColorGreen());
+                break;
+            }
+            case HudState.STYLE_AVIATION: {
+                text(c, ice ? "HUD // ENG SYS" : "HUD // BATT SYS", ix0, y0 + 42f, 18f, true, cAcc);
+                drawTextRight(c, ice ? String.format(Locale.US, "ODO %,d", Math.round(Math.max(0, s.odoKm)))
+                                     : String.format(Locale.US, "%.1f kWh", Math.max(0, s.remainKwh)),
+                        ix1, y0 + 42f, 18f, false, cMut);
+
+                // Vertical Ladder Tape Gauge on left
+                float tx = ix0 + 16f, ty0 = y0 + 82f, th = 372f, tw = 16f;
+                roundRect(c, tx, ty0, tx + tw, ty0 + th, 4f, cTrk);
+                float fillH = th * (float) (pctVal / 100.0);
+                roundRect(c, tx, ty0 + th - fillH, tx + tw, ty0 + th, 4f, cAcc);
+                float ptrY = ty0 + th - fillH + 7f;
+                text(c, "◄", tx + tw + 6f, ptrY, 18f, true, cAcc);
+
+                float mx = ix0 + 86f;
+                text(c, ice ? "FUEL LEVEL" : "STATE OF CHARGE", mx, y0 + 96f, 17f, false, cMut);
+                float sw = text(c, pctStr, mx, y0 + 174f, 76f, true, cAcc);
+                text(c, "%", mx + sw + 6f, y0 + 174f, 28f, false, cMut);
+                drawFourStats(c, mx, mx + 176f, y0 + 256f, 96f,
+                        "RANGE", dteStr + " km", ice ? "AVG" : "ECON", econTxt, k2, v2, k4, v4, cMut, cPri);
+
+                text(c, ice ? "ENG RPM" : "THRUST / REGEN", ix0, y0 + 522f, 18f, false, cMut);
+                drawTextRight(c, pwrVal, ix1, y0 + 522f, 24f, true, cAcc);
+                break;
+            }
+            case HudState.STYLE_RETRO_VFD: {
+                text(c, ice ? "VFD // ENGINE" : "VFD // E-DRIVE", ix0, y0 + 42f, 18f, true, cAcc);
+                drawTextRight(c, ice ? String.format(Locale.US, "TRIP %.1f", Math.max(0, s.tripKm))
+                                     : String.format(Locale.US, "%.1f kWh", Math.max(0, s.remainKwh)),
+                        ix1, y0 + 42f, 18f, false, cMut);
+
+                // 14-step rising diagonal VFD ramp bar reacting live to Power / RPM
+                int steps = 14;
+                float g = 6f, bw = (iw - g * (steps - 1)) / steps, baseBottom = y0 + 168f;
+                float ratio = ice ? Math.max(0.15f, Math.min(1f, rpm / 5500f))
+                                  : Math.max(0.15f, Math.min(1f, ((float) kwVal + 15f) / 55f));
+                int litN = Math.round(ratio * steps);
+                for (int i = 0; i < steps; i++) {
+                    float bx = ix0 + i * (bw + g);
+                    float bh = 26f + i * 5.2f;
+                    int col = (i < litN)
+                            ? (i >= 11 ? cAcc2 : (i >= 8 ? themeColor(0xFFFFAD33, lightTheme) : cAcc))
+                            : cTrk;
+                    roundRect(c, bx, baseBottom - bh, bx + bw, baseBottom, 3f, col);
+                }
+
+                float sw = text(c, pctStr, ix0, y0 + 252f, 68f, true, cAcc);
+                text(c, "%", ix0 + sw + 6f, y0 + 252f, 26f, false, cMut);
+                drawTextRight(c, dteStr + " km", ix1, y0 + 230f, 34f, true, cPri);
+                drawTextRight(c, econTxt, ix1, y0 + 258f, 18f, false, cMut);
+
+                drawFourStats(c, ix0, cx + 10f, y0 + 318f, 88f, k1, v1, k2, v2, k3, v3, k4, v4, cMut, cPri);
+                text(c, ice ? "RPM" : "LIVE POWER", ix0, y0 + 522f, 18f, false, cMut);
+                drawTextRight(c, pwrVal, ix1, y0 + 522f, 24f, true, themeColor(0xFFFFAD33, lightTheme));
+                break;
+            }
+            case HudState.STYLE_CHRONO: {
+                text(c, "CHRONOMETER", ix0, y0 + 42f, 18f, false, cMut);
+                drawTextRight(c, ice ? String.format(Locale.US, "%,d km", Math.round(Math.max(0, s.odoKm)))
+                                     : String.format(Locale.US, "%.1f kWh", Math.max(0, s.remainKwh)),
+                        ix1, y0 + 42f, 18f, false, cMut);
+
+                float dcx = cx, dcy = y0 + 206f, dr = 142f;
+                // 36 Watch ticks
+                for (int i = 0; i < 36; i++) {
+                    double a = Math.toRadians(-225.0 + (i / 35.0) * 270.0);
+                    boolean maj = (i % 5 == 0);
+                    float r0 = dr - (maj ? 16f : 10f), r1 = dr;
+                    strokeLine(c, dcx + (float) (r0 * Math.cos(a)), dcy + (float) (r0 * Math.sin(a)),
+                            dcx + (float) (r1 * Math.cos(a)), dcy + (float) (r1 * Math.sin(a)),
+                            maj ? 2.8f : 1.5f, withAlpha(cAcc2 & 0x00FFFFFF, maj ? 0.85f : 0.35f));
+                }
+                pStroke.setStrokeWidth(4f);
+                pStroke.setColor(cTrk);
+                rf.set(dcx - 108f, dcy - 108f, dcx + 108f, dcy + 108f);
+                c.drawArc(rf, 135f, 270f, false, pStroke);
+                pStroke.setColor(cAcc);
+                c.drawArc(rf, 135f, (float) (270.0 * pctVal / 100.0), false, pStroke);
+
+                // Live sweeping needle
+                float nFrac = ice ? Math.max(0.05f, Math.min(1f, rpm / 6000f))
+                                  : Math.max(-0.4f, Math.min(1f, (float) (kwVal / 45.0)));
+                double nDeg = ice ? (-210.0 + nFrac * 240.0) : (-90.0 + nFrac * 95.0);
+                double nRad = Math.toRadians(nDeg);
+                strokeLine(c, dcx - (float) (14f * Math.cos(nRad)), dcy - (float) (14f * Math.sin(nRad)),
+                        dcx + (float) (114f * Math.cos(nRad)), dcy + (float) (114f * Math.sin(nRad)), 4.5f, cAcc);
+                pFill.setShader(null);
+                pFill.setColor(cAcc2);
+                c.drawCircle(dcx, dcy, 8f, pFill);
+
+                float sw = measure(pctStr, 50f, true);
+                text(c, pctStr, cx - (sw + 22f) * 0.5f, dcy + 86f, 50f, true, cPri);
+                text(c, "%", cx - (sw + 22f) * 0.5f + sw + 4f, dcy + 86f, 22f, false, cAcc);
+                String rngS = dteStr + " km · " + econTxt;
+                text(c, rngS, cx - measure(rngS, 19f, false) * 0.5f, dcy + 118f, 19f, false, cMut);
+
+                float[] c3x = {ix0, ix0 + iw * 0.36f, ix0 + iw * 0.72f};
+                text(c, ice ? "COOL" : "BMS", c3x[0], y0 + 398f, 16f, false, cMut);
+                text(c, ice ? v1 : String.format(Locale.US, "%.1f%%", Math.max(0, s.bmsSocPct)), c3x[0], y0 + 428f, 24f, true, cPri);
+                text(c, ice ? "12V" : "TEMP", c3x[1], y0 + 398f, 16f, false, cMut);
+                text(c, v2, c3x[1], y0 + 428f, 24f, true, cPri);
+                text(c, ice ? "AVG" : "CELL Δ", c3x[2], y0 + 398f, 16f, false, cMut);
+                text(c, ice ? String.format(Locale.US, "%.1f", Math.max(0, s.avgFuelKmL)) : v4, c3x[2], y0 + 428f, 24f, true, cPri);
+
+                text(c, ice ? "ENGINE RPM" : "CHRONO POWER", ix0, y0 + 522f, 18f, false, cMut);
+                drawTextRight(c, pwrVal, ix1, y0 + 522f, 24f, true, cAcc);
+                break;
+            }
+        }
+    }
+
+    private int styleColorGreen() {
+        return themeColor(0xFF3DD68C, lightTheme);
+    }
+
+    private void drawFourStats(Canvas c, float xL, float xR, float yTop, float rowGap,
+                               String k1, String v1, String k2, String v2,
+                               String k3, String v3, String k4, String v4, int cMut, int cPri) {
+        text(c, k1, xL, yTop, 17f, false, cMut);
+        text(c, v1, xL, yTop + 32f, 26f, true, cPri);
+        text(c, k2, xR, yTop, 17f, false, cMut);
+        text(c, v2, xR, yTop + 32f, 26f, true, cPri);
+        text(c, k3, xL, yTop + rowGap, 17f, false, cMut);
+        text(c, v3, xL, yTop + rowGap + 32f, 26f, true, cPri);
+        text(c, k4, xR, yTop + rowGap, 17f, false, cMut);
+        text(c, v4, xR, yTop + rowGap + 32f, 26f, true, cPri);
+    }
+
+    private void drawSplitPowerBar(Canvas c, float x0, float y0, float w, float h,
+                                   boolean ice, double kwVal, int rpm, int trkCol, int driveCol, int regCol) {
+        roundRect(c, x0, y0, x0 + w, y0 + h, h * 0.5f, trkCol);
+        if (ice) {
+            float fw = Math.max(8f, w * Math.min(1f, rpm / 7000f));
+            roundRect(c, x0, y0, x0 + fw, y0 + h, h * 0.5f, driveCol);
+        } else {
+            float zero = x0 + w * 0.28f;
+            if (kwVal >= 0) {
+                float fw = (w * 0.72f) * (float) Math.min(1.0, kwVal / 120.0);
+                if (fw >= 2f) roundRect(c, zero, y0, zero + fw, y0 + h, h * 0.5f, driveCol);
+            } else {
+                float rw = (w * 0.28f) * (float) Math.min(1.0, -kwVal / 50.0);
+                if (rw >= 2f) roundRect(c, zero - rw, y0, zero, y0 + h, h * 0.5f, regCol);
+            }
+            roundRect(c, zero - 2f, y0 - 4f, zero + 2f, y0 + h + 4f, 2f, themeColor(0xFFC9CBD1, lightTheme));
+        }
+    }
+
+    private void drawSegmentedBar(Canvas c, float x0, float y0, float w, float h, int segs, float gap,
+                                  boolean ice, double kwVal, int rpm, int trkCol, int onCol, int hotCol, int regCol) {
+        float sw = (w - gap * (segs - 1)) / segs;
+        int zeroIdx = Math.max(2, segs / 4);
+        for (int i = 0; i < segs; i++) {
+            float sx0 = x0 + i * (sw + gap);
+            int clr = trkCol;
+            if (ice) {
+                int lit = Math.round((rpm / 7000f) * segs);
+                if (i < lit) clr = (i >= segs - 3) ? hotCol : onCol;
+            } else if (kwVal >= 0) {
+                int lit = (int) Math.round((kwVal / 80.0) * (segs - zeroIdx));
+                if (i >= zeroIdx && i < zeroIdx + lit) clr = (i >= segs - 2) ? hotCol : onCol;
+            } else {
+                int lit = (int) Math.round((-kwVal / 40.0) * zeroIdx);
+                if (i < zeroIdx && i >= zeroIdx - lit) clr = regCol;
+            }
+            roundRect(c, sx0, y0, sx0 + sw, y0 + h, 3f, clr);
+        }
+    }
+
+    private void drawStyledMedia(Canvas c, HudState s) {
+        final float x0 = 1392f, w = 512f, centerX = x0 + w * 0.5f, innerW = 448f, ix0 = 1424f, ix1 = 1872f;
+        int cPri = stylePriColor(), cMut = styleMutColor(), cDim = styleDimColor(), cTrk = styleTrkColor();
+        int cAcc = styleAccentColor(), cAcc2 = styleAccent2Color();
+
+        float artW = 304f, artH = 304f;
+        float artX = centerX - artW * 0.5f;
+        float artY = 44f;
+        float artCx = artX + artW * 0.5f, artCy = artY + artH * 0.5f;
+
+        if (hudStyle == HudState.STYLE_AURORA) {
+            float breath = 1.0f + 0.10f * (float) Math.sin(camSimTimeSec * 1.4f);
+            softGlow(c, artCx + 8f * (float) Math.sin(camSimTimeSec * 0.8f), artCy - 6f,
+                    205f * breath, 0xEB5A73, lightTheme ? 0.16f : 0.24f, false);
+            softGlow(c, artCx - 12f, artCy + 10f, 175f, cAcc & 0x00FFFFFF, lightTheme ? 0.12f : 0.16f, false);
+        } else if (hudStyle == HudState.STYLE_RETRO_VFD) {
+            float pulse = 0.28f + 0.16f * (float) Math.sin(camSimTimeSec * 2.4f);
+            pStroke.setStrokeWidth(2.4f);
+            pStroke.setColor(withAlpha(cAcc & 0x00FFFFFF, pulse));
+            c.drawCircle(artCx, artCy, artW * 0.50f, pStroke);
+            softGlow(c, artCx, artCy, artW * 0.56f, cAcc2 & 0x00FFFFFF, 0.14f, !lightTheme);
+        } else if (hudStyle == HudState.STYLE_CHRONO) {
+            float rot = (camSimTimeSec * 15f) % 360f;
+            float r = artW * 0.51f;
+            rf.set(artCx - r, artCy - r, artCx + r, artCy + r);
+            pStroke.setStrokeWidth(1.8f);
+            pStroke.setColor(withAlpha(cAcc2 & 0x00FFFFFF, 0.34f));
+            for (int k = 0; k < 24; k++) {
+                c.drawArc(rf, rot + k * 15f, 6f, false, pStroke);
+            }
+        }
+
+        if (hudStyle == HudState.STYLE_OLED_GOLD) {
+            text(c, "MEDIA", ix0, 32f, 15f, true, cMut);
+            drawTextRight(c, "BT AUDIO", ix1, 32f, 15f, true, cMut);
+        }
+
+        drawAnimatedMediaContent(c, s, centerX, innerW, artX, artY, artW, artH, 18f,
+                394f, 19f, cDim, 444f, 40f, cPri, 488f, 25f, cMut);
+
+        boolean real = s.mediaTitle != null && !s.mediaTitle.isEmpty() && !"미디어 재생 대기 중".equals(s.mediaTitle);
+
+        // Animated audio visualizers between artist and progress bar
+        if (real && s.mediaPlaying) {
+            if (hudStyle == HudState.STYLE_TAYCAN) {
+                for (int i = 0; i < 6; i++) {
+                    float hBar = 6f + 12f * (0.5f + 0.5f * (float) Math.sin(camSimTimeSec * (5.2f + i * 1.1f) + i * 1.7f));
+                    float bx = centerX - 27f + i * 10f;
+                    roundRect(c, bx, 511f - hBar, bx + 5f, 511f, 2f, cAcc);
+                }
+            } else if (hudStyle == HudState.STYLE_N_PIXEL) {
+                for (int i = 0; i < 6; i++) {
+                    float a = (Math.sin(camSimTimeSec * 6.0f + i * 1.3f) > -0.2f) ? 0.95f : 0.25f;
+                    float dx = centerX - 30f + i * 11f;
+                    roundRect(c, dx, 502f, dx + 6f, 508f, 2f, withAlpha(cAcc & 0x00FFFFFF, a));
+                }
+            } else if (hudStyle == HudState.STYLE_AVIATION) {
+                path.reset();
+                float w0 = centerX - 96f;
+                for (int i = 0; i <= 24; i++) {
+                    float u = i / 24f;
+                    float wx = w0 + u * 192f;
+                    float amp = (5f + 3f * (float) Math.sin(camSimTimeSec * 4.5f)) * (float) Math.sin(u * Math.PI);
+                    float wy = 505f + (float) Math.sin(u * 14f + camSimTimeSec * 8f) * amp;
+                    if (i == 0) path.moveTo(wx, wy); else path.lineTo(wx, wy);
+                }
+                pIcon.setColor(cAcc);
+                pIcon.setStrokeWidth(2.2f);
+                c.drawPath(path, pIcon);
+            }
+        }
+
+        int pos = real ? Math.max(0, s.mediaPosSec) : 0, dur = real ? Math.max(0, s.mediaDurSec) : 0;
+        roundRect(c, ix0, 518f, ix1, 524f, 3f, cTrk);
+        if (dur > 0 && pos > 0) {
+            roundRect(c, ix0, 518f, ix0 + innerW * Math.min(1f, pos / (float) dur), 524f, 3f, cAcc);
+        }
+        String posTxt = (pos / 60) + ":" + String.format(Locale.US, "%02d", pos % 60);
+        String durTxt = dur > 0 ? ("-" + ((dur - pos) / 60) + ":" + String.format(Locale.US, "%02d", Math.max(0, dur - pos) % 60)) : "--:--";
+        text(c, posTxt, ix0, 556f, 20f, false, cMut);
+        drawTextRight(c, durTxt, ix1, 556f, 20f, false, cMut);
     }
 
     private void drawClimate(Canvas c, HudState s) {

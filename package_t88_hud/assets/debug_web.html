@@ -154,6 +154,20 @@
         </div>
       </div>
       <div class="row">
+        <span class="sub">디자인 테마</span>
+        <div class="seg" id="hudStyleSeg" style="flex-wrap:wrap;max-width:340px">
+          <button class="btn sm" data-val="classic">기본 (테슬라)</button>
+          <button class="btn sm" data-val="obsidian">A 옵시디언</button>
+          <button class="btn sm" data-val="taycan">B 타이칸</button>
+          <button class="btn sm" data-val="aurora">C 오로라</button>
+          <button class="btn sm" data-val="oled_gold">D 퓨어 OLED</button>
+          <button class="btn sm" data-val="n_pixel">E 현대 N 픽셀</button>
+          <button class="btn sm" data-val="aviation">F 에비에이션</button>
+          <button class="btn sm" data-val="retro_vfd">G 레트로 VFD</button>
+          <button class="btn sm" data-val="chrono">H 크로노</button>
+        </div>
+      </div>
+      <div class="row">
         <span class="sub">파워트레인</span>
         <div class="seg" id="ptSeg">
           <button class="btn sm" data-val="auto">자동</button>
@@ -184,6 +198,12 @@
           <div class="swatch" data-col="2"><span class="chip-col" style="background:#f1f5f9"></span>화이트</div>
           <div class="swatch" data-col="3"><span class="chip-col" style="background:#2557a7"></span>블루</div>
           <div class="swatch" data-col="4"><span class="chip-col" style="background:#1c1f26"></span>블랙</div>
+        </div>
+      </div>
+      <div>
+        <div class="sub" style="margin-bottom:6px">미디어 전환 테스트</div>
+        <div class="row" style="justify-content:flex-start">
+          <button class="btn sm" onclick="patch({nextTrack:true})">다음 곡 테스트 (전환 애니메이션)</button>
         </div>
       </div>
       <div>
@@ -335,6 +355,16 @@
           <button class="btn sm" data-val="fork_right">우분기</button>
           <button class="btn sm" data-val="roundabout">회전교차로</button>
           <button class="btn sm" data-val="off">끄기</button>
+        </div>
+      </div>
+      <div class="row">
+        <span class="sub">신호등 감지 (콤마)</span>
+        <div class="seg" id="trafficLightSeg">
+          <button class="btn sm" data-val="off">꺼짐</button>
+          <button class="btn sm" data-val="red">적색</button>
+          <button class="btn sm" data-val="stop">정지감속</button>
+          <button class="btn sm" data-val="green">녹색</button>
+          <button class="btn sm" data-val="left">좌회전</button>
         </div>
       </div>
       <div class="sl-box">
@@ -653,6 +683,7 @@ function render() {
 
   document.querySelectorAll('#modeSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.mode === a.mode));
   document.querySelectorAll('#themeSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.val === a.theme));
+  document.querySelectorAll('#hudStyleSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.val === (a.hudStyle || 'classic')));
   document.querySelectorAll('#ptSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.val === a.pt));
   document.querySelectorAll('#trafficModeSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.val === (a.trafficMode || 'clean')));
   document.querySelectorAll('#car3dSeg .btn').forEach(b => b.classList.toggle('active', (b.dataset.val === '1') === !!a.car3d));
@@ -701,6 +732,7 @@ function render() {
   document.getElementById('trafficBtn').classList.toggle('active', !!m.showTraffic);
   document.querySelectorAll('#roadScenSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.val === (m.roadScenario || 'auto')));
   document.querySelectorAll('#interScenSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.val === (m.intersectionScenario || 'auto')));
+  document.querySelectorAll('#trafficLightSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.val === (m.trafficLight || 'off')));
   document.getElementById('rLeadDist').value = Math.round(m.leadDistM);
   document.getElementById('vLeadDist').textContent = Math.round(m.leadDistM) + ' m';
   document.getElementById('rLeadY').value = Math.round(m.leadYRightM * 10);
@@ -745,10 +777,12 @@ function render() {
 function wireEvents() {
   document.querySelectorAll('#modeSeg .btn').forEach(b => b.onclick = () => patchImmediate({mode: b.dataset.mode}));
   document.querySelectorAll('#themeSeg .btn').forEach(b => b.onclick = () => patchImmediate({theme: b.dataset.val}));
+  document.querySelectorAll('#hudStyleSeg .btn').forEach(b => b.onclick = () => patchImmediate({hudStyle: b.dataset.val}));
   document.querySelectorAll('#ptSeg .btn').forEach(b => b.onclick = () => patchImmediate({pt: b.dataset.val}));
   document.querySelectorAll('#trafficModeSeg .btn').forEach(b => b.onclick = () => patchImmediate({trafficMode: b.dataset.val}));
   document.querySelectorAll('#roadScenSeg .btn').forEach(b => b.onclick = () => patchImmediate({roadScenario: b.dataset.val}));
   document.querySelectorAll('#interScenSeg .btn').forEach(b => b.onclick = () => patchImmediate({intersectionScenario: b.dataset.val}));
+  document.querySelectorAll('#trafficLightSeg .btn').forEach(b => b.onclick = () => patchImmediate({trafficLight: b.dataset.val}));
   document.querySelectorAll('#car3dSeg .btn').forEach(b => b.onclick = () => patchImmediate({car3d: b.dataset.val === '1'}));
   document.querySelectorAll('#colorSwatches .swatch').forEach(el => el.onclick = () => patchImmediate({carColor: +el.dataset.col}));
 

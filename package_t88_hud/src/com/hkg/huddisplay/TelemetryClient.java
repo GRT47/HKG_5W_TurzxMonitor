@@ -98,6 +98,11 @@ public final class TelemetryClient {
                 state.rightBlinker = false;
                 state.leftBlindspot = false;
                 state.rightBlindspot = false;
+                state.trafficState = HudState.TL_OFF;
+                state.carrotManTrafficState = HudState.TL_OFF;
+                state.longXState = -1;
+                state.trafficStopDistM = 0f;
+                state.trafficLightMs = 0L;
             }
             return state.copy();
         }
@@ -574,6 +579,34 @@ public final class TelemetryClient {
                     else if (!txt.isEmpty()) target.tbtRoad = txt;
                     p += sLen;
                 }
+                if (p + 24 <= end) {
+                    int cmTraffic = bb.getInt(p + 20);
+                    if (cmTraffic >= HudState.TL_OFF && cmTraffic <= HudState.TL_LEFT) {
+                        target.carrotManTrafficState = cmTraffic;
+                        target.trafficLightMs = nowMs;
+                    }
+                }
+                return true;
+            }
+            case 8: { // longitudinalPlan (accels, speeds, jerks + tFollow, desiredDistance, myDrivingMode, xState, trafficState)
+                int p = base + 8;
+                int end = base + len;
+                for (int li = 0; li < 3; li++) {
+                    if (p + 2 > end) return false;
+                    int cnt = bb.getShort(p) & 0xFFFF;
+                    p += 2 + cnt * 4;
+                    if (p > end) return false;
+                }
+                if (p + 20 > end) return false;
+                float desiredDist = bb.getFloat(p + 4);
+                int xState = bb.getInt(p + 12);
+                int tState = bb.getInt(p + 16);
+                target.longXState = xState;
+                if (tState >= HudState.TL_OFF && tState <= HudState.TL_LEFT) {
+                    target.trafficState = tState;
+                }
+                target.trafficStopDistM = (!Float.isNaN(desiredDist) && desiredDist > 0.5f && desiredDist < 150f) ? desiredDist : 0f;
+                target.trafficLightMs = nowMs;
                 return true;
             }
             case 6: { // selfdriveState
