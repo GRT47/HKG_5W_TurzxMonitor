@@ -1,8 +1,8 @@
 {
   "package": "com.hkg.huddisplay",
-  "versionCode": 105,
-  "versionName": "1.0.5",
-  "apkUrl": "https://github.com/GRT47/HKG_5W_TurzxMonitor/releases/download/hud-v1.0.5/HkgHudDisplay.apk",
-  "sha256": "6e6af5eca495e01a9368c8d3f926ed9e57dc1c229e1ec6ad35c8e1afae9f4971",
-  "notes": "실시간 Comma modelV2 차선·도로경계·궤적 렌더링, 도로 곡률 기반 주행 시점, TBT+e-Horizon 3D 가상 교차로, 착석 풍향 아이콘 개편 및 크루즈 목표 속도 깜빡임 수정"
+  "versionCode": 106,
+  "versionName": "1.0.6",
+  "apkUrl": "https://github.com/GRT47/HKG_5W_TurzxMonitor/releases/download/hud-v1.0.6/HkgHudDisplay.apk",
+  "sha256": "1f156ec7e7d7f877ab76e3f99f45270948532362d41f786f510aa5e26e9327c5",
+  "notes": "보더리스 애니메이션 테마 8종 추가, 앨범아트 테두리 그라데이션 제거 및 곡 전환 애니메이션, 콤마 신호등 감지 사인·정지 거리·도로 정지선 표시"
 }
