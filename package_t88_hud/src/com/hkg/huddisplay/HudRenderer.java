@@ -3746,28 +3746,90 @@ public final class HudRenderer {
         }
     }
 
-    private void drawMedia(Canvas c, HudState s) {
-        float[] ar = curL.rect("art");
-        if (ar != null && s.albumArt != null) {
-            int sc = c.save();
-            path.reset();
-            rf.set(ar[0], ar[1], ar[0] + ar[2], ar[1] + ar[3]);
-            float rad = ar.length > 4 ? ar[4] : 16f;
-            path.addRoundRect(rf, rad, rad, Path.Direction.CW);
-            c.clipPath(path);
-            drawImage(c, s.albumArt, ar[0], ar[1], ar[2], ar[3]);
-            c.restoreToCount(sc);
+    private boolean mediaFadeLight = false;
+    private float mediaFadeX = -1f, mediaFadeY = -1f, mediaFadeW = -1f, mediaFadeH = -1f;
+    private LinearGradient mediaFadeL, mediaFadeR, mediaFadeT, mediaFadeB;
+    private RadialGradient mediaFadeCorner;
+
+    private void ensureMediaFadeShaders(float x, float y, float w, float h, boolean light) {
+        if (mediaFadeL != null && mediaFadeLight == light
+                && mediaFadeX == x && mediaFadeY == y
+                && mediaFadeW == w && mediaFadeH == h) {
+            return;
         }
+        mediaFadeLight = light;
+        mediaFadeX = x;
+        mediaFadeY = y;
+        mediaFadeW = w;
+        mediaFadeH = h;
+        int bgRgb = light ? 0x00FFFFFF : 0x0017181B;
+        float[] edgePos = {0f, 0.22f, 0.48f, 0.74f, 1f};
+        int[] edgeCols = {0xFF000000 | bgRgb, 0xCC000000 | bgRgb, 0x6B000000 | bgRgb, 0x1F000000 | bgRgb, bgRgb};
+        mediaFadeL = new LinearGradient(x, 0f, x + 64f, 0f, edgeCols, edgePos, Shader.TileMode.CLAMP);
+        mediaFadeR = new LinearGradient(x + w, 0f, x + w - 64f, 0f, edgeCols, edgePos, Shader.TileMode.CLAMP);
+        mediaFadeT = new LinearGradient(0f, y, 0f, y + 60f, edgeCols, edgePos, Shader.TileMode.CLAMP);
+        mediaFadeB = new LinearGradient(0f, y + h, 0f, y + h - 72f, edgeCols, edgePos, Shader.TileMode.CLAMP);
+        float[] radPos = {0f, 0.58f, 0.76f, 0.90f, 1f};
+        int[] radCols = {bgRgb, bgRgb, 0x38000000 | bgRgb, 0xB8000000 | bgRgb, 0xFF000000 | bgRgb};
+        mediaFadeCorner = new RadialGradient(
+                x + w * 0.5f, y + h * 0.5f, Math.max(w, h) * 0.54f,
+                radCols, radPos, Shader.TileMode.CLAMP);
+    }
+
+    private void drawMedia(Canvas c, HudState s) {
+        float[] pr = curL.rect("prog");
+        float[] ar = curL.rect("art");
+        float centerX = pr != null ? (pr[0] + pr[2] * 0.5f) : (ar != null ? ar[0] + ar[2] * 0.5f : 1648f);
+        float innerW = pr != null ? pr[2] : (ar != null ? ar[2] : 448f);
+
+        int cardBg = lightTheme ? 0xFFFFFFFF : 0xFF17181B;
+        if (ar != null) {
+            pFill.setShader(null);
+            pFill.setColor(cardBg);
+            c.drawRect(ar[0] - 2f, ar[1] - 2f, ar[0] + ar[2] + 2f, ar[1] + ar[3] + 2f, pFill);
+        }
+
+        float artW = 336f, artH = 336f;
+        float artX = centerX - artW * 0.5f;
+        float artY = 28f;
+        if (s.albumArt != null) {
+            int bw = s.albumArt.getWidth(), bh = s.albumArt.getHeight();
+            if (bw > 0 && bh > 0) {
+                int side = Math.min(bw, bh);
+                int sx = (bw - side) / 2, sy = (bh - side) / 2;
+                rs.set(sx, sy, sx + side, sy + side);
+                rf.set(artX, artY, artX + artW, artY + artH);
+                c.drawBitmap(s.albumArt, rs, rf, pBmp);
+            }
+        } else if (curBase != null && ar != null) {
+            rs.set(Math.round(ar[0]) + 4, Math.round(ar[1]) + 4,
+                    Math.round(ar[0] + ar[2]) - 4, Math.round(ar[1] + ar[3]) - 4);
+            rf.set(artX, artY, artX + artW, artY + artH);
+            c.drawBitmap(curBase, rs, rf, pBmp);
+        }
+
+        ensureMediaFadeShaders(artX, artY, artW, artH, lightTheme);
+        pFill.setShader(mediaFadeL);
+        c.drawRect(artX - 2f, artY - 2f, artX + 64f, artY + artH + 2f, pFill);
+        pFill.setShader(mediaFadeR);
+        c.drawRect(artX + artW - 64f, artY - 2f, artX + artW + 2f, artY + artH + 2f, pFill);
+        pFill.setShader(mediaFadeT);
+        c.drawRect(artX - 2f, artY - 2f, artX + artW + 2f, artY + 60f, pFill);
+        pFill.setShader(mediaFadeB);
+        c.drawRect(artX - 2f, artY + artH - 72f, artX + artW + 2f, artY + artH + 2f, pFill);
+        pFill.setShader(mediaFadeCorner);
+        c.drawRect(artX - 2f, artY - 2f, artX + artW + 2f, artY + artH + 2f, pFill);
+        pFill.setShader(null);
+
         boolean real = s.mediaTitle != null && !s.mediaTitle.isEmpty() && !"미디어 재생 대기 중".equals(s.mediaTitle);
-        field(c, "src", s.mediaSource, 0);
-        field(c, "title", real ? s.mediaTitle : "미디어 재생 대기 중", 0);
+        fieldCentered(c, "src", s.mediaSource, centerX, innerW, 0);
+        fieldCentered(c, "title", real ? s.mediaTitle : "미디어 재생 대기 중", centerX, innerW, 0);
         String sub = s.mediaArtist != null ? s.mediaArtist : "";
         if (s.mediaAlbum != null && !s.mediaAlbum.isEmpty() && !s.mediaAlbum.equals(s.mediaArtist)) {
             sub = sub.isEmpty() ? s.mediaAlbum : (sub + " · " + s.mediaAlbum);
         }
-        field(c, "artist", real ? sub : "", 0);
+        fieldCentered(c, "artist", real ? sub : "", centerX, innerW, 0);
         int pos = real ? Math.max(0, s.mediaPosSec) : 0, dur = real ? Math.max(0, s.mediaDurSec) : 0;
-        float[] pr = curL.rect("prog");
         if (pr != null && dur > 0) barFill(c, pr, pr[0], pr[0] + pr[2] * Math.min(1f, pos / (float) dur), themeColor(0xFFF5F5F7, lightTheme));
         field(c, "pos", (pos / 60) + ":" + String.format(Locale.US, "%02d", pos % 60), 0);
         field(c, "dur", dur > 0 ? ("-" + ((dur - pos) / 60) + ":" + String.format(Locale.US, "%02d", Math.max(0, dur - pos) % 60)) : "--:--", 0);
@@ -3909,6 +3971,16 @@ public final class HudRenderer {
 
     private void field(Canvas c, String key, String value, int color, boolean showUnit) {
         fieldWithUnit(c, key, value, color, showUnit ? null : "");
+    }
+
+    private void fieldCentered(Canvas c, String key, String value, float centerX, float maxW, int color) {
+        Field f = curL.fields.get(key);
+        if (f == null || value == null || value.isEmpty()) return;
+        float fitW = maxW > 0f ? maxW : f.maxW;
+        String v = fit(value, f.size, f.bold, fitW);
+        float wv = measure(v, f.size, f.bold);
+        int fc = color != 0 ? themeColor(color, lightTheme) : themeColor(f.color, lightTheme);
+        text(c, v, centerX - wv * 0.5f, f.y, f.size, f.bold, fc);
     }
 
     private void fieldWithUnit(Canvas c, String key, String value, int color, String unitOverride) {
