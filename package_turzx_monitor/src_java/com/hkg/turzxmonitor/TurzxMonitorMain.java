@@ -335,6 +335,33 @@ public class TurzxMonitorMain {
         public int ehTbtSideMask = 0;
         public long ehTbtSideMaskMs = 0L;
 
+        public static final int TL_OFF = 0;
+        public static final int TL_RED = 1;
+        public static final int TL_GREEN = 2;
+        public static final int TL_LEFT = 3;
+        public int carrotTrafficState = TL_OFF;
+        public int carrotManTrafficState = TL_OFF;
+        public int carrotXState = -1;
+        public float carrotStopDistM = 0f;
+        public long carrotTrafficMs = 0L;
+
+        /** Resolves current Comma traffic light state (0=off, 1=red, 2=green, 3=left-turn green). */
+        public int resolveTrafficLightState(long nowMs) {
+            if (!carrotConnected || carrotTrafficMs <= 0L || (nowMs - carrotTrafficMs) > 2500L) {
+                return TL_OFF;
+            }
+            if (carrotManTrafficState == TL_LEFT) return TL_LEFT;
+            if (carrotTrafficState == TL_RED || carrotTrafficState == TL_GREEN) return carrotTrafficState;
+            if (carrotManTrafficState == TL_RED || carrotManTrafficState == TL_GREEN) return carrotManTrafficState;
+            return TL_OFF;
+        }
+
+        /** True while Comma longitudinal planner is actively slowing/stopped for a traffic light. */
+        public boolean isTrafficStopping(long nowMs) {
+            return resolveTrafficLightState(nowMs) == TL_RED
+                    && (carrotXState == 3 || carrotXState == 5 || carrotXState == 6);
+        }
+
         /** Cruise speed target is shown only when cruise is actively engaged in Drive/unspecified gear. */
         public boolean isCruiseEngaged() {
             if (!carrotConnected) return false;
@@ -3021,6 +3048,8 @@ public class TurzxMonitorMain {
             private static int lastSpeed = -1;
             private static long lastSpeedNs = 0L;
             private static double decel = 0.0;
+            private static float tlAlpha = 0f, tlPulseSec = 0f, tlGreenBoostSec = 0f, tlLastTbtX0 = -1f;
+            private static int tlDisplayState = TelemetrySnapshot.TL_OFF, tlPrevState = TelemetrySnapshot.TL_OFF;
 
             static boolean isReady() {
                 return layoutEv != null && baseEv != null;
@@ -3511,6 +3540,25 @@ public class TurzxMonitorMain {
                     lastSpeedNs = now;
                 }
                 String gear = (s.gearPos != null && !s.gearPos.isEmpty()) ? s.gearPos : "D";
+                boolean parkedNow = "P".equals(gear);
+                long tlNowMs = System.currentTimeMillis();
+                int tlNow = s.resolveTrafficLightState(tlNowMs);
+                if (tlPrevState == TelemetrySnapshot.TL_RED && (tlNow == TelemetrySnapshot.TL_GREEN || tlNow == TelemetrySnapshot.TL_LEFT)) {
+                    tlGreenBoostSec = 3.5f;
+                } else if (tlNow == TelemetrySnapshot.TL_RED || tlNow == TelemetrySnapshot.TL_OFF || parkedNow) {
+                    tlGreenBoostSec = 0f;
+                } else if (tlGreenBoostSec > 0f) {
+                    tlGreenBoostSec = Math.max(0f, tlGreenBoostSec - dt);
+                }
+                tlPrevState = tlNow;
+                if (!parkedNow && tlNow != TelemetrySnapshot.TL_OFF) {
+                    tlDisplayState = tlNow;
+                    tlAlpha = Math.min(1f, tlAlpha + dt / 0.22f);
+                } else {
+                    tlAlpha = Math.max(0f, tlAlpha - dt / 0.35f);
+                    if (tlAlpha <= 0.01f) tlDisplayState = TelemetrySnapshot.TL_OFF;
+                }
+                tlPulseSec += dt;
                 boolean head = LampProbe.headLampsOn();
                 double totalKw = s.getTotalPowerKw();
                 long nowMsL = System.currentTimeMillis();
@@ -4334,6 +4382,38 @@ public class TurzxMonitorMain {
                             new int[]{(a0 << 24) | rgb, rgb}, new float[]{0f, 1f}, clamp));
                     mDrawPath.invoke(c, path, pFill);
                     mSetShader.invoke(pFill, new Object[]{null});
+                }
+
+                // Red traffic light stop-line bar across ego lane
+                if (tlAlpha > 0.02f && tlDisplayState == TelemetrySnapshot.TL_RED && "D".equals(gear)) {
+                    float stopD = (s.carrotStopDistM >= 5f && s.carrotStopDistM <= 55f) ? s.carrotStopDistM : 22f;
+                    if (hasLead) {
+                        stopD = Math.min(stopD, Math.max(5f, smoothLeadDist - 2.2f));
+                    }
+                    if (stopD >= 4.5f) {
+                        float stopX = camX(egoD, stopD);
+                        float glowHalf = 0.72f;
+                        int washA = Math.round(74f * tlAlpha);
+                        mPReset.invoke(path);
+                        mPMove.invoke(path, camU(stopX - glowHalf, -1.86f), camV(stopX - glowHalf));
+                        mPLine.invoke(path, camU(stopX - glowHalf, 1.86f), camV(stopX - glowHalf));
+                        mPLine.invoke(path, camU(stopX + glowHalf, 1.86f), camV(stopX + glowHalf));
+                        mPLine.invoke(path, camU(stopX + glowHalf, -1.86f), camV(stopX + glowHalf));
+                        mPClose.invoke(path);
+                        mSetColor.invoke(pFill, (washA << 24) | 0xFF3B30);
+                        mDrawPath.invoke(c, path, pFill);
+
+                        float barHalf = 0.26f;
+                        int barA = Math.round(225f * tlAlpha);
+                        mPReset.invoke(path);
+                        mPMove.invoke(path, camU(stopX - barHalf, -1.78f), camV(stopX - barHalf));
+                        mPLine.invoke(path, camU(stopX - barHalf, 1.78f), camV(stopX - barHalf));
+                        mPLine.invoke(path, camU(stopX + barHalf, 1.78f), camV(stopX + barHalf));
+                        mPLine.invoke(path, camU(stopX + barHalf, -1.78f), camV(stopX + barHalf));
+                        mPClose.invoke(path);
+                        mSetColor.invoke(pFill, (barA << 24) | 0xFF453A);
+                        mDrawPath.invoke(c, path, pFill);
+                    }
                 }
 
                 // Stabilized vehicles far -> near: neighbour lanes (tracked) + lead; sprite per viewing angle / elevation with hysteresis
@@ -5223,7 +5303,9 @@ public class TurzxMonitorMain {
                 }
                 // turn-by-turn card (hidden without a destination)
                 boolean tbt = s.carrotTbtDistM > 0 && vz != null;
+                tlLastTbtX0 = -1f;
                 if (tbt) drawTbt(c, s, vz);
+                if (!parked && !pdwActive && tlAlpha > 0.02f && vz != null) drawTrafficLightSign(c, s, vz);
                 if (!pdwActive) drawTpms(c, s, vz, parked && !tbt);
                 if (!parked && !pdwActive) {
                     Field lf = L.fields.get("lane");
@@ -5234,6 +5316,137 @@ public class TurzxMonitorMain {
                         text(c, "차선 ", lf.x - pw, lf.y, lf.size, false, themeColor(0xFF5A5D64, lightTheme));
                         field(c, "lane", lane, 0);
                     }
+                }
+            }
+
+            private static int withAlpha(int rgb, float alpha) {
+                int a = Math.max(0, Math.min(255, Math.round(alpha * 255f)));
+                return (rgb & 0x00FFFFFF) | (a << 24);
+            }
+
+            private static void drawTrafficLightSign(Object c, TelemetrySnapshot s, float[] vz) throws Exception {
+                int st = tlDisplayState;
+                if (st == TelemetrySnapshot.TL_OFF) return;
+                boolean compact = vz[3] < 450f;
+                float bw = compact ? 102f : 124f;
+                float bh = compact ? 38f : 46f;
+                float cx = vz[0] + vz[2] * (compact ? 0.51f : 0.52f);
+                if (tlLastTbtX0 > 0f) {
+                    cx = Math.max(compact ? 305f : 355f, Math.min(cx, tlLastTbtX0 - bw * 0.5f - (compact ? 10f : 16f)));
+                }
+                float x0 = cx - bw * 0.5f;
+                float y0 = vz[1] + (compact ? 18f : 24f);
+                float r = compact ? 11.0f : 13.5f;
+                float gap = compact ? 29f : 35f;
+                float cy = y0 + bh * 0.5f;
+                float a = tlAlpha;
+                long nowMs = System.currentTimeMillis();
+                boolean stopping = s.isTrafficStopping(nowMs);
+                float pulse = stopping ? (0.84f + 0.16f * (float) Math.sin(tlPulseSec * 5.2f)) : 1f;
+
+                int housingBg = withAlpha(lightTheme ? 0x161922 : 0x111319, 0.92f * a);
+                int rimRgb = (st == TelemetrySnapshot.TL_RED) ? 0xFF3B30
+                        : ((st == TelemetrySnapshot.TL_GREEN || st == TelemetrySnapshot.TL_LEFT) ? 0x22C55E : 0x525866);
+                roundRect(c, x0, y0, x0 + bw, y0 + bh, bh * 0.5f, housingBg);
+                mSetStrokeW.invoke(pStroke, 1.8f);
+                mSetColor.invoke(pStroke, withAlpha(rimRgb, (stopping ? 0.85f : 0.52f) * a * pulse));
+                mSetRf.invoke(rf, x0, y0, x0 + bw, y0 + bh);
+                mDrawRoundRect.invoke(c, rf, bh * 0.5f, bh * 0.5f, pStroke);
+
+                float[] lx = {cx - gap, cx, cx + gap};
+                int offCol = withAlpha(0x282C36, 0.90f * a);
+                for (int i = 0; i < 3; i++) {
+                    mSetShader.invoke(pFill, new Object[]{null});
+                    mSetColor.invoke(pFill, offCol);
+                    mSetRf.invoke(rf, lx[i] - r, cy - r, lx[i] + r, cy + r);
+                    mDrawOval.invoke(c, rf, pFill);
+                }
+
+                if (st == TelemetrySnapshot.TL_RED || st == TelemetrySnapshot.TL_LEFT) {
+                    float ra = (st == TelemetrySnapshot.TL_RED) ? a * pulse : (0.72f * a);
+                    softGlow(c, lx[0], cy, r * (compact ? 2.2f : 2.4f), 0xFF3B30, 0.42f * ra, !lightTheme);
+                    mSetShader.invoke(pFill, new Object[]{null});
+                    mSetColor.invoke(pFill, withAlpha(0xFF3B30, ra));
+                    mSetRf.invoke(rf, lx[0] - r, cy - r, lx[0] + r, cy + r);
+                    mDrawOval.invoke(c, rf, pFill);
+                    mSetColor.invoke(pFill, withAlpha(0xFFA8A2, 0.55f * ra));
+                    mSetRf.invoke(rf, lx[0] - r * 0.52f, cy - r * 0.52f, lx[0] + r * 0.12f, cy + r * 0.12f);
+                    mDrawOval.invoke(c, rf, pFill);
+                }
+
+                if (st == TelemetrySnapshot.TL_LEFT) {
+                    softGlow(c, lx[1], cy, r * (compact ? 2.2f : 2.4f), 0x22C55E, 0.40f * a, !lightTheme);
+                    mSetShader.invoke(pFill, new Object[]{null});
+                    mSetColor.invoke(pFill, withAlpha(0x16A34A, 0.96f * a));
+                    mSetRf.invoke(rf, lx[1] - r, cy - r, lx[1] + r, cy + r);
+                    mDrawOval.invoke(c, rf, pFill);
+                    Object arrowPaint = pIcon != null ? pIcon : pStroke;
+                    float aw = r * 0.52f;
+                    mSetColor.invoke(arrowPaint, withAlpha(0xECFDF5, a));
+                    mSetStrokeW.invoke(arrowPaint, compact ? 2.2f : 2.6f);
+                    mPReset.invoke(path);
+                    mPMove.invoke(path, lx[1] + aw, cy);
+                    mPLine.invoke(path, lx[1] - aw, cy);
+                    mPMove.invoke(path, lx[1] - aw * 0.15f, cy - aw * 0.72f);
+                    mPLine.invoke(path, lx[1] - aw, cy);
+                    mPLine.invoke(path, lx[1] - aw * 0.15f, cy + aw * 0.72f);
+                    mDrawPath.invoke(c, path, arrowPaint);
+                }
+
+                if (st == TelemetrySnapshot.TL_GREEN) {
+                    softGlow(c, lx[2], cy, r * (compact ? 2.3f : 2.5f), 0x22C55E, 0.44f * a, !lightTheme);
+                    mSetShader.invoke(pFill, new Object[]{null});
+                    mSetColor.invoke(pFill, withAlpha(0x22C55E, a));
+                    mSetRf.invoke(rf, lx[2] - r, cy - r, lx[2] + r, cy + r);
+                    mDrawOval.invoke(c, rf, pFill);
+                    mSetColor.invoke(pFill, withAlpha(0xB8F7CE, 0.55f * a));
+                    mSetRf.invoke(rf, lx[2] - r * 0.52f, cy - r * 0.52f, lx[2] + r * 0.12f, cy + r * 0.12f);
+                    mDrawOval.invoke(c, rf, pFill);
+                }
+
+                boolean hasDist = (st == TelemetrySnapshot.TL_RED)
+                        && (s.carrotXState == 3 || s.carrotXState == 6)
+                        && s.carrotStopDistM >= 2f && s.carrotStopDistM < 99f;
+                if (hasDist) {
+                    String pfx = "정지 ";
+                    String distStr = Math.round(s.carrotStopDistM) + "m";
+                    float sz1 = compact ? 14.5f : 17f;
+                    float sz2 = compact ? 18.5f : 22f;
+                    float pw1 = measure(pfx, sz1, true);
+                    float pw2 = measure(distStr, sz2, true);
+                    float totW = pw1 + pw2;
+                    float pillW = totW + (compact ? 18f : 24f);
+                    float py = y0 + bh + (compact ? 5f : 7f);
+                    float ph = compact ? 26f : 31f;
+                    roundRect(c, cx - pillW * 0.5f, py, cx + pillW * 0.5f, py + ph, ph * 0.5f,
+                            withAlpha(0x111319, 0.88f * a));
+                    float tx = cx - totW * 0.5f;
+                    float baseY = py + ph * 0.74f;
+                    text(c, pfx, tx, baseY, sz1, true, withAlpha(0xFCA5A5, a));
+                    text(c, distStr, tx + pw1, baseY, sz2, true, withAlpha(0xFFFFFF, a));
+                } else {
+                    String label;
+                    if (st == TelemetrySnapshot.TL_RED) {
+                        if (s.carrotXState == 5) label = "신호 대기";
+                        else if (s.carrotXState == 3 || s.carrotXState == 6) {
+                            label = "정지 감속";
+                        } else {
+                            label = "적색 신호";
+                        }
+                    } else if (st == TelemetrySnapshot.TL_LEFT) {
+                        label = "좌회전 신호";
+                    } else {
+                        label = tlGreenBoostSec > 0f ? "출발 신호" : "녹색 신호";
+                    }
+                    float lblSz = compact ? 14.5f : 17f;
+                    float lw = measure(label, lblSz, true);
+                    float px = lw + (compact ? 18f : 24f);
+                    float py = y0 + bh + (compact ? 5f : 7f);
+                    float ph = compact ? 23f : 27f;
+                    roundRect(c, cx - px * 0.5f, py, cx + px * 0.5f, py + ph, ph * 0.5f,
+                            withAlpha(0x111319, 0.86f * a));
+                    int txtRgb = (st == TelemetrySnapshot.TL_RED) ? 0xFCA5A5 : 0x86EFAC;
+                    text(c, label, cx - lw * 0.5f, py + ph * 0.73f, lblSz, true, withAlpha(txtRgb, a));
                 }
             }
 
@@ -5259,6 +5472,7 @@ public class TurzxMonitorMain {
                 float wRoad = measure(road, roadSize, false) + (next.isEmpty() ? 0f : roadSize * 0.4f + measure(next, roadSize, true));
                 float wText = Math.max(wNum, wRoad);
                 float h = tr[3], x1 = vz[0] + vz[2] - 20f, y0 = vz[1] + 20f, x0 = x1 - (pad * 2f + icon + pad * 0.8f + wText);
+                tlLastTbtX0 = x0;
                 roundRect(c, x0, y0, x1, y0 + h, tr.length > 4 ? tr[4] : 24f, lightTheme ? 0xEBFFFFFF : 0xDB0E0F12);
                 mSetStrokeW.invoke(pStroke, 2f);
                 mSetColor.invoke(pStroke, lightTheme ? 0xFFCBD2DF : 0xFF2A2C31);
@@ -10199,6 +10413,11 @@ public class TurzxMonitorMain {
             c.carrotTbtTurnInfoMs = liveSnapshot.carrotTbtTurnInfoMs;
             c.carrotTbtAtcType = liveSnapshot.carrotTbtAtcType;
             c.carrotTbtRoad = liveSnapshot.carrotTbtRoad;
+            c.carrotTrafficState = liveSnapshot.carrotTrafficState;
+            c.carrotManTrafficState = liveSnapshot.carrotManTrafficState;
+            c.carrotXState = liveSnapshot.carrotXState;
+            c.carrotStopDistM = liveSnapshot.carrotStopDistM;
+            c.carrotTrafficMs = liveSnapshot.carrotTrafficMs;
             c.carrotIp = liveSnapshot.carrotIp;
             c.ehStubs = (liveSnapshot.ehStubs != null) ? (float[]) liveSnapshot.ehStubs.clone() : null;
             c.ehMs = liveSnapshot.ehMs;
@@ -15306,6 +15525,35 @@ public class TurzxMonitorMain {
                     }
                     p += sLen;
                 }
+                if (p + 24 <= end) {
+                    int cmTraffic = bb.getInt(p + 20);
+                    if (cmTraffic >= 0 && cmTraffic <= 3) {
+                        target.carrotManTrafficState = cmTraffic;
+                        target.carrotTrafficMs = System.currentTimeMillis();
+                    }
+                }
+                target.carrotConnected = true;
+                return true;
+            }
+            case 8: { // longitudinalPlan (accels, speeds, jerks + tFollow, desiredDistance, myDrivingMode, xState, trafficState)
+                int p = base + 8;
+                int end = base + len;
+                for (int li = 0; li < 3; li++) {
+                    if (p + 2 > end) return false;
+                    int cnt = bb.getShort(p) & 0xFFFF;
+                    p += 2 + cnt * 4;
+                    if (p > end) return false;
+                }
+                if (p + 20 > end) return false;
+                float desiredDist = bb.getFloat(p + 4);
+                int xState = bb.getInt(p + 12);
+                int tState = bb.getInt(p + 16);
+                target.carrotXState = xState;
+                if (tState >= 0 && tState <= 3) {
+                    target.carrotTrafficState = tState;
+                }
+                target.carrotStopDistM = (!Float.isNaN(desiredDist) && desiredDist > 0.5f && desiredDist < 150f) ? desiredDist : 0f;
+                target.carrotTrafficMs = System.currentTimeMillis();
                 target.carrotConnected = true;
                 return true;
             }
@@ -16066,6 +16314,19 @@ public class TurzxMonitorMain {
         if (road == null || road.isEmpty()) road = extractJsonString(json, "szTBTMainText");
         if (road == null || road.isEmpty()) road = extractJsonString(json, "szPosRoadName");
         if (road != null && !road.isEmpty()) { target.carrotTbtRoad = road; matched = true; }
+        Integer tfState = extractJsonInt(json, "trafficState");
+        if (tfState == null) tfState = extractJsonInt(json, "traffic_state");
+        if (tfState != null && tfState.intValue() >= 0 && tfState.intValue() <= 3) {
+            target.carrotTrafficState = tfState.intValue();
+            target.carrotTrafficMs = System.currentTimeMillis();
+            matched = true;
+        }
+        Integer xSt = extractJsonInt(json, "xState");
+        if (xSt != null && xSt.intValue() >= 0 && xSt.intValue() <= 6) {
+            target.carrotXState = xSt.intValue();
+            target.carrotTrafficMs = System.currentTimeMillis();
+            matched = true;
+        }
         String ip = extractJsonString(json, "ip");
         if (isValidRemoteCarrotIp(ip)) { target.carrotIp = ip.trim(); matched = true; }
         if (matched && markConnectedIfMatched) target.carrotConnected = true;
@@ -16200,6 +16461,9 @@ public class TurzxMonitorMain {
                 ? Math.max(-0.0025f, Math.min(0.0025f, ev.pathPoly[2])) : 0f;
         sb.append(String.format(Locale.US, ",\"steerDeg\":%.1f,\"leadDistM\":%.1f,\"leadY\":%.2f,\"leadAccel\":%.2f,\"hasLead\":%b,\"laneConf\":%.1f,\"curve\":%.6f",
                 ev.steeringAngleDeg, ev.leadDistM, ev.leadYRightM, ev.leadAccelMps2, ev.hasLeadCar, ev.laneConfidencePct, curveC2));
+        sb.append(",\"trafficState\":").append(ev.resolveTrafficLightState(nowMs));
+        sb.append(",\"longXState\":").append(ev.carrotXState);
+        sb.append(String.format(Locale.US, ",\"trafficStopDistM\":%.1f", ev.carrotStopDistM));
         sb.append(",\"traffic\":[");
         if (ev.trafficLeads != null && (nowMs - ev.trafficMs) < 1500L) {
             int maxEntries = Math.min(12, ev.trafficLeads.length / TRAFFIC_STRIDE);
@@ -20332,6 +20596,43 @@ public class TurzxMonitorMain {
         eh.feedLogLine("I/Java_Layer( 1235): [Cluster] [IL TBT Info - 0x4E] ====================================================================", ehT0 + 2300L);
         eh.exportToSnapshot(ehT0 + 2300L, 36f, ehSnap);
         assertTrue(ehSnap.ehTbtSideMask == 0, "ehorizon: DisplayType=0x8 resets SideStreet mask to 0");
+
+        // 5) CVS1 longitudinalPlan (service_id=8) & extended carrotMan (service_id=5) traffic light decoding
+        byte[] lpRed = new byte[42];
+        ByteBuffer lpBb = ByteBuffer.wrap(lpRed).order(ByteOrder.LITTLE_ENDIAN);
+        lpRed[0] = 'C'; lpRed[1] = 'V'; lpRed[2] = 'S'; lpRed[3] = '1'; lpRed[4] = 8;
+        lpBb.putShort(8, (short) 1);  lpBb.putFloat(10, -1.2f);
+        lpBb.putShort(14, (short) 1); lpBb.putFloat(16, 8.0f);
+        lpBb.putShort(20, (short) 0);
+        lpBb.putFloat(22, 1.4f);
+        lpBb.putFloat(26, 18.5f);
+        lpBb.putInt(30, 1);
+        lpBb.putInt(34, 3); // XState.e2eStop
+        lpBb.putInt(38, 1); // TrafficState.red
+        assertTrue(decodeSingleCvs1Frame(lpRed, 0, lpRed.length, cSnap), "longitudinalPlan red decoded");
+        long nowTestMs = System.currentTimeMillis();
+        assertTrue(cSnap.resolveTrafficLightState(nowTestMs) == TelemetrySnapshot.TL_RED
+                && cSnap.isTrafficStopping(nowTestMs)
+                && Math.abs(cSnap.carrotStopDistM - 18.5f) < 1e-3f,
+                "CVS1 longitudinalPlan red + e2eStop + 18.5m");
+
+        lpBb.putInt(34, 2); // XState.e2eCruise
+        lpBb.putInt(38, 2); // TrafficState.green
+        assertTrue(decodeSingleCvs1Frame(lpRed, 0, lpRed.length, cSnap), "longitudinalPlan green decoded");
+        nowTestMs = System.currentTimeMillis();
+        assertTrue(cSnap.resolveTrafficLightState(nowTestMs) == TelemetrySnapshot.TL_GREEN
+                && !cSnap.isTrafficStopping(nowTestMs),
+                "CVS1 longitudinalPlan green + e2eCruise");
+
+        byte[] cmLeft = new byte[74];
+        ByteBuffer cmLeftBb = ByteBuffer.wrap(cmLeft).order(ByteOrder.LITTLE_ENDIAN);
+        cmLeft[0] = 'C'; cmLeft[1] = 'V'; cmLeft[2] = 'S'; cmLeft[3] = '1'; cmLeft[4] = 5;
+        cmLeftBb.putInt(32, -1); cmLeftBb.putInt(36, 0);
+        cmLeftBb.putInt(70, 3);
+        assertTrue(decodeSingleCvs1Frame(cmLeft, 0, cmLeft.length, cSnap), "carrotMan trafficState=3 decoded");
+        nowTestMs = System.currentTimeMillis();
+        assertTrue(cSnap.resolveTrafficLightState(nowTestMs) == TelemetrySnapshot.TL_LEFT, "CVS1 carrotMan trafficState=3 resolves TL_LEFT");
+        assertTrue(cSnap.resolveTrafficLightState(nowTestMs + 4000L) == TelemetrySnapshot.TL_OFF, "stale trafficState expires to TL_OFF");
 
         System.out.println("[TurzxMonitor] All TURZX DES-CBC USB + Chromium 1:1 HUD Assets + 4-Domain Telemetry + CVS1 + DATC + Media + GitHub OTA + DebugManager self-tests passed.");
     }
