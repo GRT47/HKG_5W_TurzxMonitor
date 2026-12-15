@@ -41,6 +41,8 @@ public final class HudView extends View implements Choreographer.FrameCallback {
     private int carColorId = 0;
     private int trafficMode = HudState.TRAFFIC_CLEAN;
     private int hudStyle = HudState.STYLE_CLASSIC;
+    private int eqStyle = HudState.EQ_BARS;
+    private boolean virtualIntersectionEnabled = true;
 
     private HudState latestSnap = new HudState();
     private final long startMs = SystemClock.uptimeMillis();
@@ -157,6 +159,20 @@ public final class HudView extends View implements Choreographer.FrameCallback {
         forceDashboardRefresh();
     }
 
+    public void setEqStyle(int style) {
+        int clamped = HudState.clampEqStyle(style);
+        this.eqStyle = clamped;
+        this.renderer.setEqStyle(clamped);
+        forceDashboardRefresh();
+    }
+
+    public void setVirtualIntersectionEnabled(boolean enabled) {
+        this.virtualIntersectionEnabled = enabled;
+        this.renderer.setVirtualIntersectionEnabled(enabled);
+        this.prevInit = false;
+        forceDashboardRefresh();
+    }
+
     public void configure(boolean demo, boolean demoParked, int themeMode, int powertrainMode,
                           boolean standbyOnScreenOff, boolean showStatusPill,
                           boolean car3dEnabled, int carColorId) {
@@ -257,11 +273,12 @@ public final class HudView extends View implements Choreographer.FrameCallback {
         boolean immediateMode = !prevInit || active != prevActive || light != prevLight || ice != prevIce;
         boolean modeChanged = immediateMode || parked != prevParked || active3d != prevActive3d;
 
-        // 1. Slow dashboard cards: 60fps during track transition; 50ms when animated borderless style, else >= 400ms
+        // 1. Slow dashboard cards: 60fps during track transition; 30fps during EQ animation; 50ms when animated borderless style, else >= 400ms
         int dh = renderer.computeDashboardHash(snap);
         boolean trackAnim = renderer.isTrackTransitioning();
-        long dashIntervalMs = trackAnim ? 0L : (renderer.hasAnimatedDashboard() ? 50L : 400L);
-        boolean dashDue = (trackAnim || renderer.hasAnimatedDashboard())
+        boolean eqAnim = renderer.isEqualizerAnimating(snap);
+        long dashIntervalMs = trackAnim ? 0L : (eqAnim ? 33L : (renderer.hasAnimatedDashboard() ? 50L : 400L));
+        boolean dashDue = (trackAnim || eqAnim || renderer.hasAnimatedDashboard())
                 ? (active && (nowMs - lastDashDrawMs >= dashIntervalMs))
                 : (active && dh != lastDashHash && (nowMs - lastDashDrawMs >= dashIntervalMs));
         if (immediateMode || dashDue) {

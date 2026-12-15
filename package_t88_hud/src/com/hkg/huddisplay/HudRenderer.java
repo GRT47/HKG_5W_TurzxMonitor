@@ -4,6 +4,7 @@ import android.content.res.AssetManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
+import android.graphics.Color;
 import android.graphics.ColorMatrixColorFilter;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
@@ -147,6 +148,16 @@ public final class HudRenderer {
     private float trackTransP = 1f;
     private float tlAlpha = 0f, tlPulseSec = 0f, tlGreenBoostSec = 0f;
     private int tlDisplayState = HudState.TL_OFF, tlPrevState = HudState.TL_OFF;
+
+    private static final int EQ_VIS_BANDS = 20;
+    private int eqStyle = HudState.EQ_BARS;
+    private final float[] eqSmooth = new float[EQ_VIS_BANDS];
+    private final float[] eqPeak = new float[EQ_VIS_BANDS];
+    private final float[] hsvTmp = new float[3];
+    private float eqFade = 0f;
+    private Bitmap eqColorLastBmp = null;
+    private int eqArtAccentRgb = 0x6E95FF;
+    private int eqArtAccent2Rgb = 0x38BDF8;
     private float smoothLeadDist = 0f;
     private float smoothLeadY = 0f;
     private float smoothLeadAccel = 0f;
@@ -162,6 +173,7 @@ public final class HudRenderer {
     private final IntersectionTracker intersectionTracker = new IntersectionTracker();
     private final IntersectionTracker.VirtualIntersection[] visIntersections = new IntersectionTracker.VirtualIntersection[IntersectionTracker.MAX_VISIBLE];
     private int visIntersectionCount = 0;
+    private boolean virtualIntersectionEnabled = true;
     private float[] navPitches = null;
 
     // Smoothed Comma modelV2 road geometry state (0 = fixed fallback, 1 = live modelV2)
@@ -185,6 +197,22 @@ public final class HudRenderer {
 
     public int getHudStyle() {
         return hudStyle;
+    }
+
+    public void setEqStyle(int style) {
+        this.eqStyle = HudState.clampEqStyle(style);
+    }
+
+    public int getEqStyle() {
+        return eqStyle;
+    }
+
+    public boolean isEqualizerAnimating(HudState s) {
+        if (eqStyle == HudState.EQ_OFF || lastStandby) return false;
+        if (eqFade > 0.01f) return true;
+        return s != null && s.mediaPlaying
+                && s.mediaTitle != null && !s.mediaTitle.isEmpty()
+                && !"미디어 재생 대기 중".equals(s.mediaTitle);
     }
 
     public boolean isBorderlessStyle() {
@@ -215,6 +243,18 @@ public final class HudRenderer {
 
     public void setTrafficMode(int mode) {
         this.trafficMode = (mode == HudState.TRAFFIC_WIDE) ? HudState.TRAFFIC_WIDE : HudState.TRAFFIC_CLEAN;
+    }
+
+    public void setVirtualIntersectionEnabled(boolean enabled) {
+        this.virtualIntersectionEnabled = enabled;
+        if (!enabled) {
+            intersectionTracker.reset();
+            visIntersectionCount = 0;
+        }
+    }
+
+    public boolean isVirtualIntersectionEnabled() {
+        return virtualIntersectionEnabled;
     }
     private float smoothKw = 0f;
     private float smoothRpm = 0f;
@@ -634,6 +674,8 @@ public final class HudRenderer {
             tlDisplayState = HudState.TL_OFF;
             tlPrevState = HudState.TL_OFF;
             tlGreenBoostSec = 0f;
+            eqFade = 0f;
+            for (int i = 0; i < EQ_VIS_BANDS; i++) { eqSmooth[i] = 0f; eqPeak[i] = 0f; }
             if (out3dState != null) out3dState.visible = false;
             return false;
         }
@@ -789,24 +831,29 @@ public final class HudRenderer {
                     modelSmoothInit = false;
                 }
             }
-            int maxPdwSim = Math.max(Math.max(s.pdwFl, Math.max(s.pdwFc, s.pdwFr)),
-                    Math.max(s.pdwRl, Math.max(s.pdwRc, s.pdwRr)));
-            boolean pdwHideNow = pdwCamBlend > 0.15f || s.pdwActive || "R".equals(gearNow)
-                    || maxPdwSim > 0 || s.rccaLeft || s.rccaRight;
-            intersectionTracker.update(
-                    dt,
-                    wallNowMs,
-                    Math.max(0, Math.round(smoothSpeed)),
-                    gearNow,
-                    false,
-                    pdwHideNow,
-                    s.tbtDistM,
-                    s.resolveTbtTurnKind(),
-                    s.tbtSideMask,
-                    s.ehStubs,
-                    s.ehMs
-            );
-            visIntersectionCount = intersectionTracker.getVisible(visIntersections);
+            if (virtualIntersectionEnabled) {
+                int maxPdwSim = Math.max(Math.max(s.pdwFl, Math.max(s.pdwFc, s.pdwFr)),
+                        Math.max(s.pdwRl, Math.max(s.pdwRc, s.pdwRr)));
+                boolean pdwHideNow = pdwCamBlend > 0.15f || s.pdwActive || "R".equals(gearNow)
+                        || maxPdwSim > 0 || s.rccaLeft || s.rccaRight;
+                intersectionTracker.update(
+                        dt,
+                        wallNowMs,
+                        Math.max(0, Math.round(smoothSpeed)),
+                        gearNow,
+                        false,
+                        pdwHideNow,
+                        s.tbtDistM,
+                        s.resolveTbtTurnKind(),
+                        s.tbtSideMask,
+                        s.ehStubs,
+                        s.ehMs
+                );
+                visIntersectionCount = intersectionTracker.getVisible(visIntersections);
+            } else {
+                intersectionTracker.reset();
+                visIntersectionCount = 0;
+            }
         }
         if (!parkAnimInit) {
             parkAnimInit = true;
@@ -1159,6 +1206,44 @@ public final class HudRenderer {
         }
         tlPulseSec += dt;
 
+        boolean eqWant = !parked && eqStyle != HudState.EQ_OFF && mediaRealNow && s.mediaPlaying;
+        if (eqWant) {
+            eqFade = Math.min(1f, eqFade + dt / 0.24f);
+        } else {
+            eqFade = Math.max(0f, eqFade - dt / 0.42f);
+        }
+        boolean useRealFft = eqWant && s.audioFftLive && (wallNowMs - s.audioFftMs) < 1200L;
+        float aEqUp = 1f - (float) Math.exp(-dt * 26f);
+        float aEqDn = 1f - (float) Math.exp(-dt * 9.5f);
+        float titleSeed = (mediaTitleNow != null ? (Math.abs(mediaTitleNow.hashCode()) % 100) : 17) * 0.0628f;
+        for (int i = 0; i < EQ_VIS_BANDS; i++) {
+            float target;
+            if (!eqWant) {
+                target = 0f;
+            } else if (useRealFft) {
+                float srcPos = (i / (float) (EQ_VIS_BANDS - 1)) * (HudState.EQ_BANDS - 1);
+                int idx0 = (int) srcPos;
+                int idx1 = Math.min(HudState.EQ_BANDS - 1, idx0 + 1);
+                float frac = srcPos - idx0;
+                float v = s.audioFft[idx0] * (1f - frac) + s.audioFft[idx1] * frac;
+                target = Math.max(0.06f, Math.min(1f, v));
+            } else {
+                float u = i / (float) (EQ_VIS_BANDS - 1);
+                float beat = (float) Math.pow(0.5 + 0.5 * Math.sin(camSimTimeSec * 4.2f + titleSeed), 2.2) * (1f - u * 0.72f);
+                float mid = (0.36f + 0.34f * (float) Math.sin(camSimTimeSec * (5.6f + u * 4.8f) + i * 0.85f + titleSeed))
+                        * (1f - Math.abs(u - 0.45f) * 0.7f);
+                float air = 0.24f * (0.5f + 0.5f * (float) Math.sin(camSimTimeSec * (9.2f + u * 5f) + i * 1.9f)) * u;
+                target = Math.max(0.10f, Math.min(0.96f, 0.14f + 0.54f * beat + 0.34f * mid + air));
+            }
+            float cur = eqSmooth[i];
+            eqSmooth[i] = cur + (target - cur) * (target >= cur ? aEqUp : aEqDn);
+            if (eqSmooth[i] >= eqPeak[i]) {
+                eqPeak[i] = eqSmooth[i];
+            } else {
+                eqPeak[i] = Math.max(eqSmooth[i], eqPeak[i] - dt * 0.52f);
+            }
+        }
+
         if (out3dState != null) {
             out3dState.speedKph = smoothSpeed;
             out3dState.steerDeg = smoothSteer;
@@ -1201,6 +1286,7 @@ public final class HudRenderer {
         int h = 17;
         h = 31 * h + (lastStandby ? 1 : 0);
         h = 31 * h + hudStyle;
+        h = 31 * h + eqStyle;
         h = 31 * h + (lightTheme ? 1 : 0);
         h = 31 * h + (lastIceMode ? 1 : 0);
         if (lastIceMode) {
@@ -4254,6 +4340,153 @@ public final class HudRenderer {
         c.restoreToCount(clipSc);
     }
 
+    private void extractAlbumAccentIfNeeded(Bitmap bmp) {
+        if (bmp == eqColorLastBmp) return;
+        eqColorLastBmp = bmp;
+        if (bmp == null || bmp.getWidth() < 8 || bmp.getHeight() < 8) {
+            eqArtAccentRgb = 0x6E95FF;
+            eqArtAccent2Rgb = 0x38BDF8;
+            return;
+        }
+        int bw = bmp.getWidth(), bh = bmp.getHeight();
+        int bestRgb = 0x6E95FF, secRgb = 0x38BDF8;
+        float bestScore = -1f, secScore = -1f;
+        for (int gx = 1; gx < 8; gx++) {
+            for (int gy = 1; gy < 8; gy++) {
+                int px = bmp.getPixel((bw * gx) / 8, (bh * gy) / 8);
+                Color.colorToHSV(px, hsvTmp);
+                float sat = hsvTmp[1], val = hsvTmp[2];
+                if (val < 0.22f || sat < 0.15f) continue;
+                float score = sat * (0.45f + 0.55f * val);
+                if (score > bestScore) {
+                    secScore = bestScore;
+                    secRgb = bestRgb;
+                    bestScore = score;
+                    bestRgb = boostAccentBrightness(px);
+                } else if (score > secScore && Math.abs(hueDiff(px, bestRgb)) > 28f) {
+                    secScore = score;
+                    secRgb = boostAccentBrightness(px);
+                }
+            }
+        }
+        eqArtAccentRgb = bestRgb;
+        eqArtAccent2Rgb = (secScore > 0.1f) ? secRgb : blendRgb(bestRgb, 0xFFFFFF, 0.35f);
+    }
+
+    private static float hueDiff(int rgbA, int rgbB) {
+        float[] a = new float[3], b = new float[3];
+        Color.colorToHSV(rgbA, a);
+        Color.colorToHSV(rgbB, b);
+        float d = Math.abs(a[0] - b[0]);
+        return Math.min(d, 360f - d);
+    }
+
+    private static int boostAccentBrightness(int rgb) {
+        float[] h = new float[3];
+        Color.colorToHSV(rgb, h);
+        h[1] = Math.min(1f, Math.max(0.45f, h[1] * 1.12f));
+        h[2] = Math.max(0.76f, h[2]);
+        return Color.HSVToColor(h) & 0x00FFFFFF;
+    }
+
+    private void drawMediaEqualizer(Canvas c, HudState s, boolean drawHaloPhase,
+                                    float centerX, float innerW, float artCx, float artCy, float artW,
+                                    float eqTop, float eqBot, int themeAccRgb, int themeAcc2Rgb, int trkCol) {
+        if (eqStyle == HudState.EQ_OFF || eqFade <= 0.01f) return;
+        extractAlbumAccentIfNeeded(s != null ? s.albumArt : null);
+        boolean mixStrong = hudStyle == HudState.STYLE_CLASSIC
+                || hudStyle == HudState.STYLE_OBSIDIAN
+                || hudStyle == HudState.STYLE_AURORA
+                || hudStyle == HudState.STYLE_OLED_GOLD;
+        int col1 = mixStrong ? blendRgb(themeAccRgb & 0x00FFFFFF, eqArtAccentRgb, 0.72f)
+                             : blendRgb(themeAccRgb & 0x00FFFFFF, eqArtAccentRgb, 0.36f);
+        int col2 = mixStrong ? blendRgb(themeAcc2Rgb & 0x00FFFFFF, eqArtAccent2Rgb, 0.72f)
+                             : blendRgb(themeAcc2Rgb & 0x00FFFFFF, eqArtAccent2Rgb, 0.36f);
+        float a = eqFade;
+
+        if (eqStyle == HudState.EQ_HALO) {
+            if (drawHaloPhase) {
+                float bass = (eqSmooth[0] + eqSmooth[1] + eqSmooth[2] + eqSmooth[3]) * 0.25f;
+                float mid = (eqSmooth[6] + eqSmooth[8] + eqSmooth[10] + eqSmooth[12]) * 0.25f;
+                softGlow(c, artCx, artCy, artW * (0.64f + 0.16f * bass), col1, (lightTheme ? 0.22f : 0.32f) * a, !lightTheme);
+                softGlow(c, artCx + 10f * (float) Math.sin(camSimTimeSec * 1.8f), artCy - 8f,
+                        artW * (0.54f + 0.14f * mid), col2, (lightTheme ? 0.14f : 0.22f) * a, !lightTheme);
+
+                int rays = 36;
+                float rIn = artW * 0.545f;
+                float rMaxAdd = 34f;
+                pIcon.setStrokeWidth(4.2f);
+                for (int i = 0; i < rays; i++) {
+                    int symIdx = (i < rays / 2) ? i : (rays - 1 - i);
+                    float uBand = symIdx / (float) (rays / 2 - 1);
+                    int bIdx = Math.min(EQ_VIS_BANDS - 1, Math.round(uBand * (EQ_VIS_BANDS - 1)));
+                    float mag = eqSmooth[bIdx];
+                    float ang = (float) (-Math.PI * 0.5 + (i / (float) rays) * Math.PI * 2.0);
+                    float cosA = (float) Math.cos(ang), sinA = (float) Math.sin(ang);
+                    float rOut = rIn + 4f + rMaxAdd * mag;
+                    int rayRgb = blendRgb(col1, col2, uBand);
+                    pIcon.setColor(withAlpha(rayRgb, (0.38f + 0.58f * mag) * a));
+                    c.drawLine(artCx + cosA * rIn, artCy + sinA * rIn, artCx + cosA * rOut, artCy + sinA * rOut, pIcon);
+                }
+            } else {
+                // Sleek beat line above progress bar when Halo mode is active
+                float energy = (eqSmooth[1] + eqSmooth[4] + eqSmooth[8] + eqSmooth[12]) * 0.25f;
+                float bw = Math.max(48f, (innerW - 80f) * (0.28f + 0.72f * energy));
+                roundRect(c, centerX - bw * 0.5f, eqBot - 4f, centerX + bw * 0.5f, eqBot, 2f,
+                        withAlpha(blendRgb(col1, col2, energy), 0.72f * a));
+            }
+            return;
+        }
+
+        if (drawHaloPhase) return;
+
+        float areaW = innerW - 24f;
+        float xStart = centerX - areaW * 0.5f;
+        float spanH = Math.max(20f, eqBot - eqTop);
+
+        if (eqStyle == HudState.EQ_MIRROR) {
+            int bars = 28;
+            float gap = 5f;
+            float bw = (areaW - gap * (bars - 1)) / bars;
+            float midY = (eqTop + eqBot) * 0.5f;
+            float halfMax = spanH * 0.48f;
+            roundRect(c, xStart, midY - 0.8f, xStart + areaW, midY + 0.8f, 1f, withAlpha(col1, 0.25f * a));
+            for (int i = 0; i < bars; i++) {
+                float distCtr = Math.abs((i + 0.5f) / bars - 0.5f) * 2f; // 0 at center (bass), 1 at edges (treble)
+                float fIdx = distCtr * (EQ_VIS_BANDS - 1);
+                int i0 = Math.min(EQ_VIS_BANDS - 1, (int) fIdx);
+                int i1 = Math.min(EQ_VIS_BANDS - 1, i0 + 1);
+                float val = eqSmooth[i0] * (1f - (fIdx - i0)) + eqSmooth[i1] * (fIdx - i0);
+                float hh = Math.max(2.5f, halfMax * val * a);
+                float bx0 = xStart + i * (bw + gap);
+                int barRgb = blendRgb(col1, col2, distCtr);
+                int barCol = withAlpha(barRgb, (0.48f + 0.52f * val) * a);
+                roundRect(c, bx0, midY - hh, bx0 + bw, midY + hh, bw * 0.48f, barCol);
+            }
+            return;
+        }
+
+        // Default: EQ_BARS (20-band spectrum bars + peak-hold caps)
+        int bars = EQ_VIS_BANDS;
+        float gap = 6f;
+        float bw = (areaW - gap * (bars - 1)) / bars;
+        for (int i = 0; i < bars; i++) {
+            float u = i / (float) (bars - 1);
+            float val = eqSmooth[i] * a;
+            float pk = eqPeak[i] * a;
+            float bx0 = xStart + i * (bw + gap);
+            roundRect(c, bx0, eqBot - 4f, bx0 + bw, eqBot, 2f, withAlpha(trkCol & 0x00FFFFFF, 0.45f * a));
+            float bh = Math.max(4f, spanH * val);
+            int barRgb = blendRgb(col1, col2, u);
+            roundRect(c, bx0, eqBot - bh, bx0 + bw, eqBot, bw * 0.42f, withAlpha(barRgb, (0.58f + 0.42f * eqSmooth[i]) * a));
+            float py = eqBot - Math.max(4f, spanH * pk) - 4f;
+            if (py < eqBot - bh - 1f) {
+                roundRect(c, bx0, Math.max(eqTop - 3f, py), bx0 + bw, Math.max(eqTop - 3f, py) + 3.2f, 1.6f,
+                        withAlpha(lightTheme ? barRgb : 0xFFFFFF, 0.88f * a));
+            }
+        }
+    }
+
     private void drawMedia(Canvas c, HudState s) {
         float[] pr = curL.rect("prog");
         float[] ar = curL.rect("art");
@@ -4261,25 +4494,33 @@ public final class HudRenderer {
         float innerW = pr != null ? pr[2] : (ar != null ? ar[2] : 448f);
 
         int cardBg = lightTheme ? 0xFFFFFFFF : 0xFF17181B;
-        if (ar != null) {
-            pFill.setShader(null);
-            pFill.setColor(cardBg);
-            c.drawRect(ar[0] - 2f, ar[1] - 2f, ar[0] + ar[2] + 2f, ar[1] + ar[3] + 2f, pFill);
-        }
+        pFill.setShader(null);
+        pFill.setColor(cardBg);
+        c.drawRect(centerX - innerW * 0.5f - 14f, 26f, centerX + innerW * 0.5f + 14f, 514f, pFill);
 
-        float artW = 304f, artH = 304f;
+        boolean halo = eqStyle == HudState.EQ_HALO;
+        boolean compactArt = eqStyle == HudState.EQ_BARS || eqStyle == HudState.EQ_MIRROR;
+        float artW = halo ? 264f : (compactArt ? 282f : 304f), artH = artW;
         float artX = centerX - artW * 0.5f;
-        float artY = 44f;
-        Field sf = curL.fields.get("src"), tf = curL.fields.get("title"), af = curL.fields.get("artist");
-        float srcY = sf != null ? sf.y : 394f, srcSz = sf != null ? sf.size : 19f;
-        int srcCol = sf != null ? themeColor(sf.color, lightTheme) : themeColor(0xFF707580, lightTheme);
-        float titleY = tf != null ? tf.y : 444f, titleSz = tf != null ? tf.size : 40f;
-        int titleCol = tf != null ? themeColor(tf.color, lightTheme) : themeColor(0xFFF5F5F7, lightTheme);
-        float artTextY = af != null ? af.y : 488f, artTextSz = af != null ? af.size : 25f;
-        int artTextCol = af != null ? themeColor(af.color, lightTheme) : themeColor(0xFF9EA4B0, lightTheme);
+        float artY = halo ? 52f : (compactArt ? 30f : 44f);
+        float artCx = artX + artW * 0.5f, artCy = artY + artH * 0.5f;
 
+        Field sf = curL.fields.get("src"), tf = curL.fields.get("title"), af = curL.fields.get("artist");
+        float srcY = halo ? 374f : (compactArt ? 348f : (sf != null ? sf.y : 394f));
+        float srcSz = sf != null ? sf.size : 19f;
+        int srcCol = sf != null ? themeColor(sf.color, lightTheme) : themeColor(0xFF707580, lightTheme);
+        float titleY = halo ? 424f : (compactArt ? 396f : (tf != null ? tf.y : 444f));
+        float titleSz = compactArt ? 36f : (tf != null ? tf.size : 40f);
+        int titleCol = tf != null ? themeColor(tf.color, lightTheme) : themeColor(0xFFF5F5F7, lightTheme);
+        float artTextY = halo ? 468f : (compactArt ? 434f : (af != null ? af.y : 488f));
+        float artTextSz = compactArt ? 23f : (af != null ? af.size : 25f);
+        int artTextCol = af != null ? themeColor(af.color, lightTheme) : themeColor(0xFF9EA4B0, lightTheme);
+        int trkRgb = lightTheme ? 0xD8DFE9 : 0x262932;
+
+        drawMediaEqualizer(c, s, true, centerX, innerW, artCx, artCy, artW, 452f, 508f, 0x3E6AE1, 0x60A5FA, trkRgb);
         drawAnimatedMediaContent(c, s, centerX, innerW, artX, artY, artW, artH, 18f,
                 srcY, srcSz, srcCol, titleY, titleSz, titleCol, artTextY, artTextSz, artTextCol);
+        drawMediaEqualizer(c, s, false, centerX, innerW, artCx, artCy, artW, 452f, halo ? 504f : 508f, 0x3E6AE1, 0x60A5FA, trkRgb);
 
         boolean real = s.mediaTitle != null && !s.mediaTitle.isEmpty() && !"미디어 재생 대기 중".equals(s.mediaTitle);
         int pos = real ? Math.max(0, s.mediaPosSec) : 0, dur = real ? Math.max(0, s.mediaDurSec) : 0;
@@ -4878,12 +5119,14 @@ public final class HudRenderer {
         int cPri = stylePriColor(), cMut = styleMutColor(), cDim = styleDimColor(), cTrk = styleTrkColor();
         int cAcc = styleAccentColor(), cAcc2 = styleAccent2Color();
 
-        float artW = 304f, artH = 304f;
+        boolean halo = eqStyle == HudState.EQ_HALO;
+        boolean compactArt = eqStyle == HudState.EQ_BARS || eqStyle == HudState.EQ_MIRROR;
+        float artW = halo ? 264f : (compactArt ? 282f : 304f), artH = artW;
         float artX = centerX - artW * 0.5f;
-        float artY = 44f;
+        float artY = halo ? 52f : (compactArt ? 30f : 44f);
         float artCx = artX + artW * 0.5f, artCy = artY + artH * 0.5f;
 
-        if (hudStyle == HudState.STYLE_AURORA) {
+        if (hudStyle == HudState.STYLE_AURORA && eqStyle != HudState.EQ_HALO) {
             float breath = 1.0f + 0.10f * (float) Math.sin(camSimTimeSec * 1.4f);
             softGlow(c, artCx + 8f * (float) Math.sin(camSimTimeSec * 0.8f), artCy - 6f,
                     205f * breath, 0xEB5A73, lightTheme ? 0.16f : 0.24f, false);
@@ -4910,40 +5153,19 @@ public final class HudRenderer {
             drawTextRight(c, "BT AUDIO", ix1, 32f, 15f, true, cMut);
         }
 
+        drawMediaEqualizer(c, s, true, centerX, innerW, artCx, artCy, artW, 452f, 508f, cAcc, cAcc2, cTrk);
+
+        float srcY = halo ? 374f : (compactArt ? 348f : 394f);
+        float titleY = halo ? 424f : (compactArt ? 396f : 444f);
+        float titleSz = compactArt ? 36f : 40f;
+        float artistY = halo ? 468f : (compactArt ? 434f : 488f);
+        float artistSz = compactArt ? 23f : 25f;
         drawAnimatedMediaContent(c, s, centerX, innerW, artX, artY, artW, artH, 18f,
-                394f, 19f, cDim, 444f, 40f, cPri, 488f, 25f, cMut);
+                srcY, 19f, cDim, titleY, titleSz, cPri, artistY, artistSz, cMut);
 
         boolean real = s.mediaTitle != null && !s.mediaTitle.isEmpty() && !"미디어 재생 대기 중".equals(s.mediaTitle);
 
-        // Animated audio visualizers between artist and progress bar
-        if (real && s.mediaPlaying) {
-            if (hudStyle == HudState.STYLE_TAYCAN) {
-                for (int i = 0; i < 6; i++) {
-                    float hBar = 6f + 12f * (0.5f + 0.5f * (float) Math.sin(camSimTimeSec * (5.2f + i * 1.1f) + i * 1.7f));
-                    float bx = centerX - 27f + i * 10f;
-                    roundRect(c, bx, 511f - hBar, bx + 5f, 511f, 2f, cAcc);
-                }
-            } else if (hudStyle == HudState.STYLE_N_PIXEL) {
-                for (int i = 0; i < 6; i++) {
-                    float a = (Math.sin(camSimTimeSec * 6.0f + i * 1.3f) > -0.2f) ? 0.95f : 0.25f;
-                    float dx = centerX - 30f + i * 11f;
-                    roundRect(c, dx, 502f, dx + 6f, 508f, 2f, withAlpha(cAcc & 0x00FFFFFF, a));
-                }
-            } else if (hudStyle == HudState.STYLE_AVIATION) {
-                path.reset();
-                float w0 = centerX - 96f;
-                for (int i = 0; i <= 24; i++) {
-                    float u = i / 24f;
-                    float wx = w0 + u * 192f;
-                    float amp = (5f + 3f * (float) Math.sin(camSimTimeSec * 4.5f)) * (float) Math.sin(u * Math.PI);
-                    float wy = 505f + (float) Math.sin(u * 14f + camSimTimeSec * 8f) * amp;
-                    if (i == 0) path.moveTo(wx, wy); else path.lineTo(wx, wy);
-                }
-                pIcon.setColor(cAcc);
-                pIcon.setStrokeWidth(2.2f);
-                c.drawPath(path, pIcon);
-            }
-        }
+        drawMediaEqualizer(c, s, false, centerX, innerW, artCx, artCy, artW, 452f, halo ? 504f : 508f, cAcc, cAcc2, cTrk);
 
         int pos = real ? Math.max(0, s.mediaPosSec) : 0, dur = real ? Math.max(0, s.mediaDurSec) : 0;
         roundRect(c, ix0, 518f, ix1, 524f, 3f, cTrk);

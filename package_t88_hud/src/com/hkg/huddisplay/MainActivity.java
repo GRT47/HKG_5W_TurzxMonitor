@@ -3,6 +3,7 @@ package com.hkg.huddisplay;
 import android.app.Activity;
 import android.app.ActivityManager;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -18,25 +19,14 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
-import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewOutlineProvider;
 import android.view.Window;
 import android.view.WindowManager;
-import android.widget.AdapterView;
-import android.widget.ArrayAdapter;
-import android.widget.Button;
-import android.widget.CheckBox;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
-import android.widget.RadioButton;
-import android.widget.RadioGroup;
-import android.widget.ScrollView;
-import android.widget.SeekBar;
-import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 import org.json.JSONObject;
@@ -56,6 +46,7 @@ public final class MainActivity extends Activity {
     public static final String KEY_COMMA_DIRECT = "comma_direct";
     public static final String KEY_THEME = "theme_mode";
     public static final String KEY_HUD_STYLE = "hud_style";
+    public static final String KEY_EQ_STYLE = "media_eq_style";
     public static final String KEY_PT = "pt_mode";
     public static final String KEY_AUTO_START = "auto_start";
     public static final String KEY_STANDBY = "standby_screen_off";
@@ -63,6 +54,7 @@ public final class MainActivity extends Activity {
     public static final String KEY_CAR3D = "car3d_enabled";
     public static final String KEY_CAR3D_COLOR = "car3d_color";
     public static final String KEY_TRAFFIC_MODE = "traffic_mode";
+    public static final String KEY_VIRTUAL_INTERSECTION = "virtual_intersection";
     public static final String KEY_AUTO_UPDATE = "auto_update";
     public static final String KEY_UPDATE_REPO = "update_repo";
     public static final String KEY_UPDATE_BRANCH = "update_branch";
@@ -86,6 +78,7 @@ public final class MainActivity extends Activity {
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private volatile boolean manualModeActive = false;
     private volatile boolean pendingPermissionInstall = false;
+    private Dialog activeSettingsDialog;
     private boolean isResumedNow = false;
     private long lastResumeUptimeMs = 0L;
     private long lastPauseUptimeMs = 0L;
@@ -197,8 +190,8 @@ public final class MainActivity extends Activity {
         debugWebServer = new HudDebugWebServer(getAssets(), new HudDebugWebServer.Listener() {
             @Override
             public void onApplyAppConfig(final String mode, final Integer theme, final Integer hudStyle,
-                                         final Integer pt, final Boolean car3d, final Integer carColor,
-                                         final Boolean statusPill, final Integer trafficMode) {
+                                         final Integer eqStyle, final Integer pt, final Boolean car3d, final Integer carColor,
+                                         final Boolean statusPill, final Integer trafficMode, final Boolean virtualIntersection) {
                 uiHandler.post(new Runnable() {
                     @Override
                     public void run() {
@@ -226,6 +219,10 @@ public final class MainActivity extends Activity {
                             ed.putInt(KEY_HUD_STYLE, HudState.clampHudStyle(hudStyle.intValue()));
                             changed = true;
                         }
+                        if (eqStyle != null) {
+                            ed.putInt(KEY_EQ_STYLE, HudState.clampEqStyle(eqStyle.intValue()));
+                            changed = true;
+                        }
                         if (pt != null) { ed.putInt(KEY_PT, pt.intValue()); changed = true; }
                         if (car3d != null) { ed.putBoolean(KEY_CAR3D, car3d.booleanValue()); changed = true; }
                         if (carColor != null) { ed.putInt(KEY_CAR3D_COLOR, Math.max(0, Math.min(4, carColor.intValue()))); changed = true; }
@@ -233,6 +230,10 @@ public final class MainActivity extends Activity {
                         if (trafficMode != null) {
                             int tm = (trafficMode.intValue() == HudState.TRAFFIC_WIDE) ? HudState.TRAFFIC_WIDE : HudState.TRAFFIC_CLEAN;
                             ed.putInt(KEY_TRAFFIC_MODE, tm);
+                            changed = true;
+                        }
+                        if (virtualIntersection != null) {
+                            ed.putBoolean(KEY_VIRTUAL_INTERSECTION, virtualIntersection.booleanValue());
                             changed = true;
                         }
                         if (changed) ed.apply();
@@ -287,16 +288,19 @@ public final class MainActivity extends Activity {
                     String m = manualModeActive ? "manual" : (!d ? "live" : (dp ? "demo_park" : "demo_drive"));
                     int th = prefs.getInt(KEY_THEME, HudState.THEME_AUTO);
                     int hs = HudState.clampHudStyle(prefs.getInt(KEY_HUD_STYLE, HudState.STYLE_CLASSIC));
+                    int eqs = HudState.clampEqStyle(prefs.getInt(KEY_EQ_STYLE, HudState.EQ_BARS));
                     int ptm = prefs.getInt(KEY_PT, HudState.PT_AUTO);
                     app.put("mode", m);
                     app.put("theme", th == HudState.THEME_DARK ? "dark" : (th == HudState.THEME_LIGHT ? "light" : "auto"));
                     app.put("hudStyle", HudState.hudStyleKey(hs));
+                    app.put("eqStyle", HudState.eqStyleKey(eqs));
                     app.put("pt", ptm == HudState.PT_EV ? "ev" : (ptm == HudState.PT_ICE ? "ice" : "auto"));
                     app.put("car3d", prefs.getBoolean(KEY_CAR3D, true));
                     app.put("carColor", prefs.getInt(KEY_CAR3D_COLOR, 0));
                     app.put("statusPill", prefs.getBoolean(KEY_STATUS_PILL, true));
                     int tm = prefs.getInt(KEY_TRAFFIC_MODE, HudState.TRAFFIC_CLEAN);
                     app.put("trafficMode", tm == HudState.TRAFFIC_WIDE ? "wide" : "clean");
+                    app.put("virtualIntersection", prefs.getBoolean(KEY_VIRTUAL_INTERSECTION, true));
                 } catch (Throwable ignored) {
                 }
                 return app;
@@ -430,6 +434,15 @@ public final class MainActivity extends Activity {
             ed.putInt(KEY_TRAFFIC_MODE, tm);
             changed = true;
         }
+        String eqStyleStr = intent.getStringExtra("eq_style");
+        if (eqStyleStr != null) {
+            ed.putInt(KEY_EQ_STYLE, HudState.parseEqStyle(eqStyleStr));
+            changed = true;
+        }
+        if (intent.hasExtra("virtual_intersection")) {
+            ed.putBoolean(KEY_VIRTUAL_INTERSECTION, intent.getBooleanExtra("virtual_intersection", true));
+            changed = true;
+        }
         if (changed) ed.apply();
     }
 
@@ -438,12 +451,14 @@ public final class MainActivity extends Activity {
         boolean parked = prefs.getBoolean(KEY_DEMO_PARK, false);
         int theme = prefs.getInt(KEY_THEME, HudState.THEME_AUTO);
         int hudStyle = HudState.clampHudStyle(prefs.getInt(KEY_HUD_STYLE, HudState.STYLE_CLASSIC));
+        int eqStyle = HudState.clampEqStyle(prefs.getInt(KEY_EQ_STYLE, HudState.EQ_BARS));
         int pt = prefs.getInt(KEY_PT, HudState.PT_AUTO);
         boolean standby = prefs.getBoolean(KEY_STANDBY, true);
         boolean pill = prefs.getBoolean(KEY_STATUS_PILL, true);
         boolean car3d = prefs.getBoolean(KEY_CAR3D, true);
         int carColor = prefs.getInt(KEY_CAR3D_COLOR, 0);
         int trafficMode = prefs.getInt(KEY_TRAFFIC_MODE, HudState.TRAFFIC_CLEAN);
+        boolean virtualIntersection = prefs.getBoolean(KEY_VIRTUAL_INTERSECTION, true);
         String hubIp = prefs.getString(KEY_HUB_IP, "");
         String commaIp = prefs.getString(KEY_COMMA_IP, "");
         boolean commaDirect = prefs.getBoolean(KEY_COMMA_DIRECT, true);
@@ -452,6 +467,8 @@ public final class MainActivity extends Activity {
             hudView.setManualMode(manualModeActive);
             hudView.configure(demo, parked, theme, pt, standby, pill, car3d, carColor, trafficMode);
             hudView.setHudStyle(hudStyle);
+            hudView.setEqStyle(eqStyle);
+            hudView.setVirtualIntersectionEnabled(virtualIntersection);
         }
         boolean clipClassic = (hudStyle == HudState.STYLE_CLASSIC);
         if (vizBgView != null) vizBgView.setClipToOutline(clipClassic);
@@ -560,6 +577,13 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         uiHandler.removeCallbacks(autoUpdateRunnable);
+        if (activeSettingsDialog != null && activeSettingsDialog.isShowing()) {
+            try {
+                activeSettingsDialog.dismiss();
+            } catch (Throwable ignored) {
+            }
+            activeSettingsDialog = null;
+        }
         AppUpdater.setInstallStatusListener(null);
         if (debugWebServer != null) debugWebServer.stop();
         if (telemetryClient != null) telemetryClient.stop();
@@ -753,328 +777,66 @@ public final class MainActivity extends Activity {
     }
 
     private void showSettingsDialog() {
-        ScrollView scroll = new ScrollView(this);
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        int pad = 28;
-        root.setPadding(pad, pad, pad, pad);
-        scroll.addView(root);
-
-        HudState st = telemetryClient != null ? telemetryClient.snapshot() : new HudState();
-        final TextView statusTv = new TextView(this);
-        String verLine = appUpdater != null
-                ? String.format(Locale.US, "\n앱 버전: v%s (%d) · %s",
-                        appUpdater.getLocalVersionName(), appUpdater.getLocalVersionCode(), appUpdater.getStatusText())
-                : "";
-        statusTv.setText(String.format(
-                "연결 상태: 헤드유닛 %s (%s, %.1f Hz) | 콤마 %s (%s, %.1f Hz)\n웹 테스트 콘솔: http://%s:%d%s",
-                st.hubConnected ? "연결됨" : "대기중",
-                st.hubIp != null && !st.hubIp.isEmpty() ? st.hubIp : "자동탐색",
-                st.hubHz,
-                st.commaDirectConnected ? "직결" : (st.commaConnected ? "경유" : "미연결"),
-                st.commaIp != null && !st.commaIp.isEmpty() ? st.commaIp : "-",
-                st.commaHz,
-                HudDebugWebServer.getLocalIpv4(),
-                HudDebugWebServer.PORT,
-                verLine));
-        statusTv.setPadding(0, 0, 0, 18);
-        root.addView(statusTv);
-
-        TextView modeLbl = new TextView(this);
-        modeLbl.setText("표시 모드");
-        root.addView(modeLbl);
-        final RadioGroup rgMode = new RadioGroup(this);
-        rgMode.setOrientation(RadioGroup.HORIZONTAL);
-        RadioButton rbLive = new RadioButton(this); rbLive.setText("실시간"); rbLive.setId(1);
-        RadioButton rbDemo = new RadioButton(this); rbDemo.setText("데모(주행)"); rbDemo.setId(2);
-        RadioButton rbPark = new RadioButton(this); rbPark.setText("데모(주차)"); rbPark.setId(3);
-        rgMode.addView(rbLive); rgMode.addView(rbDemo); rgMode.addView(rbPark);
-        boolean curDemo = prefs.getBoolean(KEY_DEMO, false);
-        boolean curPark = prefs.getBoolean(KEY_DEMO_PARK, false);
-        rgMode.check(!curDemo ? 1 : (curPark ? 3 : 2));
-        root.addView(rgMode);
-
-        TextView hubLbl = new TextView(this);
-        hubLbl.setText("헤드유닛 IP (비워두면 UDP :8767 자동탐색)");
-        hubLbl.setPadding(0, 14, 0, 4);
-        root.addView(hubLbl);
-        final EditText etHub = new EditText(this);
-        etHub.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        etHub.setHint("자동탐색 또는 예: 192.168.43.10");
-        etHub.setText(prefs.getString(KEY_HUB_IP, ""));
-        root.addView(etHub);
-
-        TextView commaLbl = new TextView(this);
-        commaLbl.setText("콤마 3X IP (비워두면 헤드유닛 비콘 값 사용)");
-        commaLbl.setPadding(0, 10, 0, 4);
-        root.addView(commaLbl);
-        final EditText etComma = new EditText(this);
-        etComma.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        etComma.setHint("자동 또는 예: 192.168.43.55");
-        etComma.setText(prefs.getString(KEY_COMMA_IP, ""));
-        root.addView(etComma);
-
-        TextView themeLbl = new TextView(this);
-        themeLbl.setText("화면 테마");
-        themeLbl.setPadding(0, 14, 0, 4);
-        root.addView(themeLbl);
-        final RadioGroup rgTheme = new RadioGroup(this);
-        rgTheme.setOrientation(RadioGroup.HORIZONTAL);
-        RadioButton rbTAuto = new RadioButton(this); rbTAuto.setText("자동(전조등)"); rbTAuto.setId(10);
-        RadioButton rbTDark = new RadioButton(this); rbTDark.setText("다크"); rbTDark.setId(11);
-        RadioButton rbTLight = new RadioButton(this); rbTLight.setText("라이트"); rbTLight.setId(12);
-        rgTheme.addView(rbTAuto); rgTheme.addView(rbTDark); rgTheme.addView(rbTLight);
-        int curTheme = prefs.getInt(KEY_THEME, HudState.THEME_AUTO);
-        rgTheme.check(curTheme == HudState.THEME_DARK ? 11 : (curTheme == HudState.THEME_LIGHT ? 12 : 10));
-        root.addView(rgTheme);
-
-        TextView styleLbl = new TextView(this);
-        styleLbl.setText("HUD 디자인 테마 (기본 비율 · 경계없는 스타일 선택)");
-        styleLbl.setPadding(0, 12, 0, 4);
-        root.addView(styleLbl);
-        final int savedHudStyle = HudState.clampHudStyle(prefs.getInt(KEY_HUD_STYLE, HudState.STYLE_CLASSIC));
-        final String[] styleLabels = new String[HudState.STYLE_COUNT];
-        for (int i = 0; i < HudState.STYLE_COUNT; i++) styleLabels[i] = HudState.hudStyleLabel(i);
-        final Spinner spHudStyle = new Spinner(this);
-        ArrayAdapter<String> styleAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, styleLabels);
-        styleAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        spHudStyle.setAdapter(styleAdapter);
-        spHudStyle.setSelection(savedHudStyle, false);
-        spHudStyle.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+        if (isFinishing() || (activeSettingsDialog != null && activeSettingsDialog.isShowing())) {
+            return;
+        }
+        activeSettingsDialog = HudSettingsDialog.show(this, prefs, appUpdater, uiHandler, new HudSettingsDialog.Host() {
             @Override
-            public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
-                if (hudView != null) hudView.setHudStyle(pos);
-                boolean clipC = (pos == HudState.STYLE_CLASSIC);
-                if (vizBgView != null) vizBgView.setClipToOutline(clipC);
-                if (car3dView != null) car3dView.setClipToOutline(clipC);
+            public HudState snapshotTelemetry() {
+                return telemetryClient != null ? telemetryClient.snapshot() : new HudState();
             }
-            @Override public void onNothingSelected(AdapterView<?> parent) {}
-        });
-        root.addView(spHudStyle);
 
-        TextView ptLbl = new TextView(this);
-        ptLbl.setText("차종 표시");
-        ptLbl.setPadding(0, 10, 0, 4);
-        root.addView(ptLbl);
-        final RadioGroup rgPt = new RadioGroup(this);
-        rgPt.setOrientation(RadioGroup.HORIZONTAL);
-        RadioButton rbPAuto = new RadioButton(this); rbPAuto.setText("자동"); rbPAuto.setId(20);
-        RadioButton rbPEv = new RadioButton(this); rbPEv.setText("EV"); rbPEv.setId(21);
-        RadioButton rbPIce = new RadioButton(this); rbPIce.setText("ICE(내연)"); rbPIce.setId(22);
-        rgPt.addView(rbPAuto); rgPt.addView(rbPEv); rgPt.addView(rbPIce);
-        int curPt = prefs.getInt(KEY_PT, HudState.PT_AUTO);
-        rgPt.check(curPt == HudState.PT_EV ? 21 : (curPt == HudState.PT_ICE ? 22 : 20));
-        root.addView(rgPt);
-
-        TextView trafficLbl = new TextView(this);
-        trafficLbl.setText("주변 차량 표시");
-        trafficLbl.setPadding(0, 10, 0, 4);
-        root.addView(trafficLbl);
-        final RadioGroup rgTraffic = new RadioGroup(this);
-        rgTraffic.setOrientation(RadioGroup.HORIZONTAL);
-        RadioButton rbTrClean = new RadioButton(this); rbTrClean.setText("깔끔형 (인접 1차로)"); rbTrClean.setId(40);
-        RadioButton rbTrWide = new RadioButton(this); rbTrWide.setText("광역형 (1~2차로)"); rbTrWide.setId(41);
-        rgTraffic.addView(rbTrClean); rgTraffic.addView(rbTrWide);
-        int curTraffic = prefs.getInt(KEY_TRAFFIC_MODE, HudState.TRAFFIC_CLEAN);
-        rgTraffic.check(curTraffic == HudState.TRAFFIC_WIDE ? 41 : 40);
-        root.addView(rgTraffic);
-
-        final CheckBox cbCommaDirect = new CheckBox(this);
-        cbCommaDirect.setText("콤마 3X WebSocket 직결 (초저지연 3D 주행)");
-        cbCommaDirect.setChecked(prefs.getBoolean(KEY_COMMA_DIRECT, true));
-        root.addView(cbCommaDirect);
-
-        final boolean lowRam = isLowRamDevice() && Build.VERSION.SDK_INT >= 29;
-        final CheckBox cbBoot = new CheckBox(this);
-        boolean hasOverlayPerm = Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(this);
-        cbBoot.setText(hasOverlayPerm
-                ? "부팅 시 자동 전체화면 실행 (권한 허용됨)"
-                : "부팅 시 자동 전체화면 실행 (다른 앱 위에 표시 권한 필요)");
-        cbBoot.setChecked(prefs.getBoolean(KEY_AUTO_START, false));
-        if (!lowRam) {
-            root.addView(cbBoot);
-        }
-
-        final boolean isDefHome = isCurrentDefaultHome();
-        TextView homeStatus = new TextView(this);
-        if (isDefHome) {
-            homeStatus.setText("부팅 시 자동 실행 (기본 홈 앱 모드): 활성 ✓\n※ HUD 화면에서 🏠 홈 버튼을 누르면 T88 기본 런처로 전환됩니다.");
-        } else {
-            homeStatus.setText("부팅 시 자동 실행 (기본 홈 앱 모드): 미설정\n※ '기본 홈 앱 선택 열기'에서 HKG HUD Display를 선택하면 부팅 직후 자동 실행됩니다.");
-        }
-        homeStatus.setTextSize(13f);
-        homeStatus.setPadding(6, 8, 6, 8);
-        root.addView(homeStatus);
-
-        LinearLayout homeBtns = new LinearLayout(this);
-        homeBtns.setOrientation(LinearLayout.HORIZONTAL);
-        Button btnHomeSettings = new Button(this);
-        btnHomeSettings.setText("기본 홈 앱 선택 열기");
-        btnHomeSettings.setOnClickListener(v -> openHomeSettings());
-        homeBtns.addView(btnHomeSettings);
-
-        Button btnStockLauncher = new Button(this);
-        btnStockLauncher.setText("T88 기본 런처 열기");
-        btnStockLauncher.setOnClickListener(v -> openStockLauncher());
-        homeBtns.addView(btnStockLauncher);
-        root.addView(homeBtns);
-
-        final CheckBox cbStandby = new CheckBox(this);
-        cbStandby.setText("시동 OFF 수신 시 절전 대기화면");
-        cbStandby.setChecked(prefs.getBoolean(KEY_STANDBY, true));
-        root.addView(cbStandby);
-
-        final CheckBox cbPill = new CheckBox(this);
-        cbPill.setText("상단 연결·FPS 배지 표시");
-        cbPill.setChecked(prefs.getBoolean(KEY_STATUS_PILL, true));
-        root.addView(cbPill);
-
-        final CheckBox cbCar3d = new CheckBox(this);
-        cbCar3d.setText("실시간 3D 니로 EV 모델 (OpenGL)");
-        cbCar3d.setChecked(prefs.getBoolean(KEY_CAR3D, true));
-        root.addView(cbCar3d);
-
-        TextView colLbl = new TextView(this);
-        colLbl.setText("3D 차체 색상");
-        colLbl.setPadding(0, 10, 0, 4);
-        root.addView(colLbl);
-        final RadioGroup rgColor = new RadioGroup(this);
-        rgColor.setOrientation(RadioGroup.HORIZONTAL);
-        String[] colNames = {"실버", "그라파이트", "화이트", "블루", "블랙"};
-        for (int i = 0; i < colNames.length; i++) {
-            RadioButton rb = new RadioButton(this);
-            rb.setText(colNames[i]);
-            rb.setId(30 + i);
-            rgColor.addView(rb);
-        }
-        int curCol = Math.max(0, Math.min(4, prefs.getInt(KEY_CAR3D_COLOR, 0)));
-        rgColor.check(30 + curCol);
-        root.addView(rgColor);
-
-        final CheckBox cbAutoUpdate = new CheckBox(this);
-        cbAutoUpdate.setText("GitHub 자동 업데이트 확인 (주차 시 안내)");
-        cbAutoUpdate.setChecked(prefs.getBoolean(KEY_AUTO_UPDATE, true));
-        cbAutoUpdate.setPadding(0, 14, 0, 4);
-        root.addView(cbAutoUpdate);
-
-        TextView repoLbl = new TextView(this);
-        repoLbl.setText("GitHub 업데이트 저장소 / 브랜치");
-        repoLbl.setPadding(0, 8, 0, 4);
-        root.addView(repoLbl);
-        final EditText etUpdateRepo = new EditText(this);
-        etUpdateRepo.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        etUpdateRepo.setHint(AppUpdater.DEFAULT_REPO);
-        etUpdateRepo.setText(prefs.getString(KEY_UPDATE_REPO, AppUpdater.DEFAULT_REPO));
-        root.addView(etUpdateRepo);
-
-        final EditText etUpdateBranch = new EditText(this);
-        etUpdateBranch.setInputType(InputType.TYPE_CLASS_TEXT);
-        etUpdateBranch.setHint(AppUpdater.DEFAULT_BRANCH);
-        etUpdateBranch.setText(prefs.getString(KEY_UPDATE_BRANCH, AppUpdater.DEFAULT_BRANCH));
-        root.addView(etUpdateBranch);
-
-        final Button btnCheckUpdate = new Button(this);
-        AppUpdater.UpdateInfo curAvail = appUpdater != null ? appUpdater.getLatestAvailable() : null;
-        btnCheckUpdate.setText(curAvail != null
-                ? ("새 버전 v" + curAvail.versionName + " 다운로드 · 설치")
-                : "GitHub 지금 업데이트 확인");
-        btnCheckUpdate.setOnClickListener(v -> {
-            if (appUpdater == null) return;
-            String rSlug = etUpdateRepo.getText().toString().trim();
-            String bName = etUpdateBranch.getText().toString().trim();
-            if (rSlug.isEmpty()) rSlug = AppUpdater.DEFAULT_REPO;
-            if (bName.isEmpty()) bName = AppUpdater.DEFAULT_BRANCH;
-            prefs.edit().putString(KEY_UPDATE_REPO, rSlug).putString(KEY_UPDATE_BRANCH, bName).apply();
-            appUpdater.configure(rSlug, bName);
-
-            AppUpdater.UpdateInfo ready = appUpdater.getLatestAvailable();
-            if (ready != null && !ready.apkUrl.isEmpty()) {
-                showUpdateAvailableDialog(ready);
-                return;
+            @Override
+            public boolean isLowRamDevice() {
+                return MainActivity.this.isLowRamDevice();
             }
-            btnCheckUpdate.setEnabled(false);
-            btnCheckUpdate.setText("GitHub 확인 중...");
-            appUpdater.checkForUpdateAsync(null, (ok, found, msg) -> uiHandler.post(() -> {
-                btnCheckUpdate.setEnabled(true);
-                if (hudView != null) {
-                    hudView.getRenderer().setAvailableUpdateVersion(found != null ? found.versionName : "");
-                }
-                if (found != null) {
-                    btnCheckUpdate.setText("새 버전 v" + found.versionName + " 다운로드 · 설치");
-                    showUpdateAvailableDialog(found);
-                } else {
-                    btnCheckUpdate.setText("GitHub 지금 업데이트 확인");
-                    Toast.makeText(MainActivity.this, msg != null ? msg : "확인 완료", Toast.LENGTH_LONG).show();
-                }
-            }));
-        });
-        root.addView(btnCheckUpdate);
 
-        AlertDialog dlg = new AlertDialog.Builder(this)
-                .setTitle("HKG HUD Display 설정 (미디어 화면 탭)")
-                .setView(scroll)
-                .setPositiveButton("저장", (d, w) -> {
-                    int mId = rgMode.getCheckedRadioButtonId();
-                    boolean demo = mId != 1;
-                    boolean park = mId == 3;
-                    int tId = rgTheme.getCheckedRadioButtonId();
-                    int t = tId == 11 ? HudState.THEME_DARK : (tId == 12 ? HudState.THEME_LIGHT : HudState.THEME_AUTO);
-                    int hs = HudState.clampHudStyle(spHudStyle.getSelectedItemPosition());
-                    int pId = rgPt.getCheckedRadioButtonId();
-                    int p = pId == 21 ? HudState.PT_EV : (pId == 22 ? HudState.PT_ICE : HudState.PT_AUTO);
-                    int cId = rgColor.getCheckedRadioButtonId();
-                    int c = (cId >= 30 && cId <= 34) ? (cId - 30) : 0;
-                    int tm = rgTraffic.getCheckedRadioButtonId() == 41 ? HudState.TRAFFIC_WIDE : HudState.TRAFFIC_CLEAN;
-                    String rSlug = etUpdateRepo.getText().toString().trim();
-                    String bName = etUpdateBranch.getText().toString().trim();
-                    if (rSlug.isEmpty()) rSlug = AppUpdater.DEFAULT_REPO;
-                    if (bName.isEmpty()) bName = AppUpdater.DEFAULT_BRANCH;
-                    prefs.edit()
-                            .putBoolean(KEY_DEMO, demo)
-                            .putBoolean(KEY_DEMO_PARK, park)
-                            .putString(KEY_HUB_IP, etHub.getText().toString().trim())
-                            .putString(KEY_COMMA_IP, etComma.getText().toString().trim())
-                            .putInt(KEY_THEME, t)
-                            .putInt(KEY_HUD_STYLE, hs)
-                            .putInt(KEY_PT, p)
-                            .putInt(KEY_TRAFFIC_MODE, tm)
-                            .putBoolean(KEY_COMMA_DIRECT, cbCommaDirect.isChecked())
-                            .putBoolean(KEY_AUTO_START, cbBoot.isChecked())
-                            .putBoolean(KEY_STANDBY, cbStandby.isChecked())
-                            .putBoolean(KEY_STATUS_PILL, cbPill.isChecked())
-                            .putBoolean(KEY_CAR3D, cbCar3d.isChecked())
-                            .putInt(KEY_CAR3D_COLOR, c)
-                            .putBoolean(KEY_AUTO_UPDATE, cbAutoUpdate.isChecked())
-                            .putString(KEY_UPDATE_REPO, rSlug)
-                            .putString(KEY_UPDATE_BRANCH, bName)
-                            .apply();
+            @Override
+            public boolean isCurrentDefaultHome() {
+                return MainActivity.this.isCurrentDefaultHome();
+            }
+
+            @Override
+            public void openHomeSettings() {
+                MainActivity.this.openHomeSettings();
+            }
+
+            @Override
+            public void openStockLauncher() {
+                MainActivity.this.openStockLauncher();
+            }
+
+            @Override
+            public void showOverlayPermissionDialog() {
+                MainActivity.this.showOverlayPermissionDialog();
+            }
+
+            @Override
+            public void onSettingsChanged(boolean exitManualMode) {
+                if (exitManualMode) {
                     manualModeActive = false;
                     if (debugWebServer != null) debugWebServer.setManualModeFlag(false);
-                    applyConfigToRuntime();
-                    applyImmersiveUi();
-                    if (cbBoot.isChecked() && !lowRam && Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(MainActivity.this)) {
-                        showOverlayPermissionDialog();
-                    }
-                })
-                .setNegativeButton("닫기", (d, w) -> {
-                    if (hudView != null) {
-                        hudView.setHudStyle(savedHudStyle);
-                    }
-                    boolean clipC = (savedHudStyle == HudState.STYLE_CLASSIC);
-                    if (vizBgView != null) vizBgView.setClipToOutline(clipC);
-                    if (car3dView != null) car3dView.setClipToOutline(clipC);
-                    applyImmersiveUi();
-                })
-                .create();
-        dlg.setOnCancelListener(d -> {
-            if (hudView != null) {
-                hudView.setHudStyle(savedHudStyle);
+                }
+                applyConfigToRuntime();
             }
-            boolean clipC = (savedHudStyle == HudState.STYLE_CLASSIC);
-            if (vizBgView != null) vizBgView.setClipToOutline(clipC);
-            if (car3dView != null) car3dView.setClipToOutline(clipC);
-            applyImmersiveUi();
+
+            @Override
+            public void onAvailableUpdateChanged(String versionName) {
+                if (hudView != null) {
+                    hudView.getRenderer().setAvailableUpdateVersion(versionName);
+                }
+            }
+
+            @Override
+            public void showUpdateAvailableDialog(AppUpdater.UpdateInfo info) {
+                MainActivity.this.showUpdateAvailableDialog(info);
+            }
+
+            @Override
+            public void onDialogDismissed() {
+                activeSettingsDialog = null;
+                applyImmersiveUi();
+            }
         });
-        dlg.show();
     }
 }

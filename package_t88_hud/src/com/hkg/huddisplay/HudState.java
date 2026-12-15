@@ -81,6 +81,44 @@ public final class HudState {
     public static final int TRAFFIC_CLEAN = 0;
     public static final int TRAFFIC_WIDE = 1;
 
+    public static final int EQ_OFF = 0;
+    public static final int EQ_BARS = 1;
+    public static final int EQ_MIRROR = 2;
+    public static final int EQ_HALO = 3;
+    public static final int EQ_COUNT = 4;
+    public static final int EQ_BANDS = 16;
+
+    public static int clampEqStyle(int style) {
+        return (style < 0 || style >= EQ_COUNT) ? EQ_BARS : style;
+    }
+
+    public static String eqStyleKey(int style) {
+        switch (clampEqStyle(style)) {
+            case EQ_OFF: return "off";
+            case EQ_MIRROR: return "mirror";
+            case EQ_HALO: return "halo";
+            default: return "bars";
+        }
+    }
+
+    public static int parseEqStyle(String s) {
+        if (s == null) return EQ_BARS;
+        String k = s.trim().toLowerCase(Locale.US);
+        if ("off".equals(k) || "0".equals(k)) return EQ_OFF;
+        if ("mirror".equals(k) || "2".equals(k)) return EQ_MIRROR;
+        if ("halo".equals(k) || "3".equals(k)) return EQ_HALO;
+        return EQ_BARS;
+    }
+
+    public static String eqStyleLabel(int style) {
+        switch (clampEqStyle(style)) {
+            case EQ_OFF: return "끄기";
+            case EQ_MIRROR: return "대칭 미러 파형";
+            case EQ_HALO: return "앨범아트 오라 · 리듬 링";
+            default: return "스펙트럼 바 (피크 홀드)";
+        }
+    }
+
     public static final int TBT_STRAIGHT = 0;
     public static final int TBT_LEFT = 1;
     public static final int TBT_RIGHT = 2;
@@ -191,6 +229,9 @@ public final class HudState {
     public String albumArtSource = "";
     public int albumArtSeq = 0;
     public Bitmap albumArt = null;
+    public final float[] audioFft = new float[EQ_BANDS];
+    public boolean audioFftLive = false;
+    public long audioFftMs = 0L;
 
     // Driving / CarrotPilot
     public int speedKph = 0;
@@ -352,6 +393,9 @@ public final class HudState {
         c.albumArtSource = albumArtSource;
         c.albumArtSeq = albumArtSeq;
         c.albumArt = albumArt;
+        System.arraycopy(audioFft, 0, c.audioFft, 0, EQ_BANDS);
+        c.audioFftLive = audioFftLive;
+        c.audioFftMs = audioFftMs;
 
         c.speedKph = speedKph;
         c.cruiseKph = cruiseKph;
@@ -653,6 +697,15 @@ public final class HudState {
                 albumArt = null;
             } else if (!trackKey.isEmpty() && !prevTrackKey.isEmpty() && !trackKey.equals(prevTrackKey)) {
                 albumArt = null;
+            }
+            JSONArray fftArr = media.optJSONArray("fft");
+            if (fftArr != null && fftArr.length() >= EQ_BANDS && (nowMs - audioFftMs) > 300L) {
+                for (int i = 0; i < EQ_BANDS; i++) {
+                    double v = fftArr.optDouble(i, 0.0) / 255.0;
+                    audioFft[i] = (float) Math.max(0.0, Math.min(1.0, v));
+                }
+                audioFftLive = media.optBoolean("fftLive", false);
+                audioFftMs = nowMs;
             }
         }
 

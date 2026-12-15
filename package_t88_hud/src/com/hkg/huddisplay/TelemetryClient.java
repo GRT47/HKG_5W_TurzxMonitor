@@ -93,6 +93,9 @@ public final class TelemetryClient {
             if (state.commaConnected && !state.commaDirectConnected && (now - state.commaLastRxMs) > 3500L) {
                 state.commaConnected = false;
             }
+            if (!state.hubConnected || (now - state.audioFftMs) > 1500L) {
+                state.audioFftLive = false;
+            }
             if (!state.commaDirectConnected && !state.commaConnected) {
                 state.leftBlinker = false;
                 state.rightBlinker = false;
@@ -204,7 +207,22 @@ public final class TelemetryClient {
                     try {
                         DatagramPacket pkt = new DatagramPacket(rxBuf, rxBuf.length);
                         sock.receive(pkt);
-                        String txt = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), StandardCharsets.UTF_8).trim();
+                        int off = pkt.getOffset(), pLen = pkt.getLength();
+                        if (pLen >= 24 && rxBuf[off] == 'H' && rxBuf[off + 1] == 'K'
+                                && rxBuf[off + 2] == 'E' && rxBuf[off + 3] == 'Q') {
+                            int flags = rxBuf[off + 4] & 0xFF;
+                            int cnt = Math.min(HudState.EQ_BANDS, rxBuf[off + 5] & 0xFF);
+                            long nowEq = System.currentTimeMillis();
+                            synchronized (stateLock) {
+                                for (int i = 0; i < cnt; i++) {
+                                    state.audioFft[i] = (rxBuf[off + 8 + i] & 0xFF) / 255f;
+                                }
+                                state.audioFftLive = (flags & 1) != 0;
+                                state.audioFftMs = nowEq;
+                            }
+                            continue;
+                        }
+                        String txt = new String(pkt.getData(), off, pLen, StandardCharsets.UTF_8).trim();
                         if (txt.contains("hkg_turzx_hub")) {
                             JSONObject j = new JSONObject(txt);
                             String sender = pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : "";

@@ -189,6 +189,7 @@
           <button class="btn sm" data-val="0">2D 폴백</button>
         </div>
         <button class="btn sm" id="pillBtn" onclick="toggleBool('statusPill')">FPS 배지</button>
+        <button class="btn sm" id="virtInterBtn" onclick="toggleBool('virtualIntersection')">가상 교차로</button>
       </div>
       <div>
         <div class="sub" style="margin-bottom:6px">3D 차체 색상</div>
@@ -201,9 +202,20 @@
         </div>
       </div>
       <div>
-        <div class="sub" style="margin-bottom:6px">미디어 전환 테스트</div>
+        <div class="sub" style="margin-bottom:6px">미디어 이퀄라이저 (실시간 오디오 FFT)</div>
+        <div class="seg" id="eqStyleSeg">
+          <button class="btn sm" data-val="off">끄기</button>
+          <button class="btn sm" data-val="bars">스펙트럼 바</button>
+          <button class="btn sm" data-val="mirror">미러 파형</button>
+          <button class="btn sm" data-val="halo">오라 · 링</button>
+        </div>
+      </div>
+      <div>
+        <div class="sub" style="margin-bottom:6px">미디어 · FFT 테스트</div>
         <div class="row" style="justify-content:flex-start">
           <button class="btn sm" onclick="patch({nextTrack:true})">다음 곡 테스트 (전환 애니메이션)</button>
+          <button class="btn sm" id="playBtn" onclick="toggleSim('mediaPlaying')">재생/일시정지</button>
+          <button class="btn sm" id="simFftBtn" onclick="toggleSim('simFft')">모의 FFT 신호</button>
         </div>
       </div>
       <div>
@@ -684,10 +696,14 @@ function render() {
   document.querySelectorAll('#modeSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.mode === a.mode));
   document.querySelectorAll('#themeSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.val === a.theme));
   document.querySelectorAll('#hudStyleSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.val === (a.hudStyle || 'classic')));
+  document.querySelectorAll('#eqStyleSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.val === (a.eqStyle || 'bars')));
+  document.getElementById('playBtn').classList.toggle('active', !!m.mediaPlaying);
+  document.getElementById('simFftBtn').classList.toggle('active', !!m.simFft);
   document.querySelectorAll('#ptSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.val === a.pt));
   document.querySelectorAll('#trafficModeSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.val === (a.trafficMode || 'clean')));
   document.querySelectorAll('#car3dSeg .btn').forEach(b => b.classList.toggle('active', (b.dataset.val === '1') === !!a.car3d));
   document.getElementById('pillBtn').classList.toggle('active', !!a.statusPill);
+  document.getElementById('virtInterBtn').classList.toggle('active', a.virtualIntersection !== false);
   document.querySelectorAll('#colorSwatches .swatch').forEach(el => el.classList.toggle('active', +el.dataset.col === a.carColor));
 
   document.querySelectorAll('#gearBtns .btn').forEach(b => b.classList.toggle('active', b.dataset.gear === m.gearPos));
@@ -778,6 +794,7 @@ function wireEvents() {
   document.querySelectorAll('#modeSeg .btn').forEach(b => b.onclick = () => patchImmediate({mode: b.dataset.mode}));
   document.querySelectorAll('#themeSeg .btn').forEach(b => b.onclick = () => patchImmediate({theme: b.dataset.val}));
   document.querySelectorAll('#hudStyleSeg .btn').forEach(b => b.onclick = () => patchImmediate({hudStyle: b.dataset.val}));
+  document.querySelectorAll('#eqStyleSeg .btn').forEach(b => b.onclick = () => patchImmediate({eqStyle: b.dataset.val}));
   document.querySelectorAll('#ptSeg .btn').forEach(b => b.onclick = () => patchImmediate({pt: b.dataset.val}));
   document.querySelectorAll('#trafficModeSeg .btn').forEach(b => b.onclick = () => patchImmediate({trafficMode: b.dataset.val}));
   document.querySelectorAll('#roadScenSeg .btn').forEach(b => b.onclick = () => patchImmediate({roadScenario: b.dataset.val}));
