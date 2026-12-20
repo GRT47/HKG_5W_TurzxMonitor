@@ -1,6 +1,6 @@
 {
   "id": "hkg-turzxmonitor",
-  "version": "1.5.24",
+  "version": "1.5.25",
   "name": "HKG 5W TURZX 모니터",
   "hmgapi": ">=1.0.0",
   "authors": ["GRT47"],
