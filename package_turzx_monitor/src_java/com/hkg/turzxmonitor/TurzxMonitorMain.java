@@ -297,6 +297,274 @@ public class TurzxMonitorMain {
         }
     }
 
+    /**
+     * Pre-blocks stock RightScreenHome (com.mobis.splitscreen.right) temporary right-side OSD popups
+     * (hardkey media/radio changes and climate controls) without disabling manual split-screen,
+     * RearCamera, or phone calls, and without triggering HKMC_Climate's top-bar fallback popup.
+     *
+     * Verified against Niro Gen5W RightScreenHome.odex & HKMC_Climate.odex:
+     * - RightSideOsd.show() checks v.ro() (which includes v.adt, set by navi_keyboard_show/hide)
+     *   before showing SS_OSD_Window (ty=2046).
+     * - SplitScreenBase.canShowSSOsd() still returns true when v.ro() is true, so HKMC_Climate
+     *   does not fall back to ClimateNotification.
+     * - Broadcasts are strictly targeted via Intent.setPackage("com.mobis.splitscreen.right").
+     */
+    public static final class SplitOsdBlocker {
+        public static final String RIGHT_SCREEN_PKG = "com.mobis.splitscreen.right";
+        public static final String ACTION_NAVI_KB_SHOW = "com.mobis.intent.action.navi_keyboard_show";
+        public static final String ACTION_NAVI_KB_HIDE = "com.mobis.intent.action.navi_keyboard_hide";
+        private static final long REASSERT_DELAY_MS = 250L;
+        private static final long KEEPALIVE_MS = 60000L;
+
+        private static final Object LOCK = new Object();
+        private static boolean started = false;
+        private static volatile boolean enabled = false;
+        private static volatile boolean receiverRegistered = false;
+        private static volatile Object receiverObj = null;
+        private static volatile int sentCount = 0;
+        private static volatile int reassertCount = 0;
+        private static boolean immediatePending = false;
+        private static long nextActionAtMs = 0L;
+
+        public static String resolveTargetAction(boolean block) {
+            return block ? ACTION_NAVI_KB_SHOW : ACTION_NAVI_KB_HIDE;
+        }
+
+        public static boolean isEnabled() {
+            return enabled;
+        }
+
+        public static int getSentCount() {
+            return sentCount;
+        }
+
+        public static int getReassertCount() {
+            return reassertCount;
+        }
+
+        public static synchronized void start(boolean initialEnabled) {
+            if (started) {
+                setEnabled(initialEnabled);
+                return;
+            }
+            started = true;
+            enabled = initialEnabled;
+            try {
+                Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (enabled) {
+                            sendTargetedBroadcast(false);
+                        }
+                    }
+                }, "TurzxSplitOsdRestore"));
+            } catch (Throwable ignored) {
+            }
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    runLoop();
+                }
+            }, "Turzx-SplitOsdBlocker");
+            t.setDaemon(true);
+            t.start();
+        }
+
+        public static void setEnabled(boolean on) {
+            synchronized (LOCK) {
+                enabled = on;
+                immediatePending = true;
+                nextActionAtMs = 0L;
+                LOCK.notifyAll();
+            }
+            if (!started) {
+                start(on);
+            }
+        }
+
+        static void onNaviKeyboardHideBroadcast() {
+            synchronized (LOCK) {
+                if (!enabled) return;
+                reassertCount++;
+                long target = System.currentTimeMillis() + REASSERT_DELAY_MS;
+                if (nextActionAtMs <= 0L || target < nextActionAtMs) {
+                    nextActionAtMs = target;
+                }
+                LOCK.notifyAll();
+            }
+        }
+
+        private static void ensureHideReceiverRegistered() {
+            if (receiverRegistered) return;
+            try {
+                Class<?> filterCls = Class.forName("android.content.IntentFilter");
+                Object filter = filterCls.getConstructor().newInstance();
+                filterCls.getMethod("addAction", String.class).invoke(filter, ACTION_NAVI_KB_HIDE);
+                Object receiver = new NaviKbHideReceiverBridge();
+                receiverObj = receiver;
+                Class<?> amnCls = Class.forName("android.app.ActivityManagerNative");
+                Object am = amnCls.getMethod("getDefault").invoke(null);
+                if (am == null) return;
+                Class<?> appThreadCls = Class.forName("android.app.IApplicationThread");
+                Class<?> iirCls = Class.forName("android.content.IIntentReceiver");
+                try {
+                    Method regM = am.getClass().getMethod(
+                            "registerReceiver",
+                            appThreadCls, String.class, iirCls, filterCls, String.class, int.class);
+                    regM.invoke(am, null, "android", receiver, filter, null, Integer.valueOf(0));
+                } catch (NoSuchMethodException nsme) {
+                    Method regM = am.getClass().getMethod(
+                            "registerReceiver",
+                            appThreadCls, String.class, iirCls, filterCls, String.class);
+                    regM.invoke(am, null, "android", receiver, filter, null);
+                }
+                receiverRegistered = true;
+                DebugManager.logEvent("SPLIT_OSD", "Registered NaviKbHideReceiverBridge");
+            } catch (Throwable t) {
+                DebugManager.logEvent("SPLIT_OSD", "registerReceiver retry later: " + t.getClass().getSimpleName());
+            }
+        }
+
+        public static boolean sendTargetedBroadcast(boolean block) {
+            String action = resolveTargetAction(block);
+            try {
+                Class<?> intentCls = Class.forName("android.content.Intent");
+                Object intent = intentCls.getConstructor(String.class).newInstance(action);
+                intentCls.getMethod("setPackage", String.class).invoke(intent, RIGHT_SCREEN_PKG);
+
+                boolean ok = false;
+                Object sysCtx = TurzxOverlayController.getSysContext();
+                if (sysCtx != null) {
+                    try {
+                        sysCtx.getClass().getMethod("sendBroadcast", intentCls).invoke(sysCtx, intent);
+                        ok = true;
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (!ok) {
+                    Class<?> amnCls = Class.forName("android.app.ActivityManagerNative");
+                    Object am = amnCls.getMethod("getDefault").invoke(null);
+                    if (am != null) {
+                        Class<?> iAppThreadCls = Class.forName("android.app.IApplicationThread");
+                        Class<?> iirCls = Class.forName("android.content.IIntentReceiver");
+                        Class<?> bundleCls = Class.forName("android.os.Bundle");
+                        Method bcM = am.getClass().getMethod(
+                                "broadcastIntent",
+                                iAppThreadCls,
+                                intentCls,
+                                String.class,
+                                iirCls,
+                                int.class,
+                                String.class,
+                                bundleCls,
+                                String.class,
+                                int.class,
+                                boolean.class,
+                                boolean.class,
+                                int.class
+                        );
+                        bcM.invoke(
+                                am,
+                                null,
+                                intent,
+                                null,
+                                null,
+                                Integer.valueOf(0),
+                                null,
+                                null,
+                                null,
+                                Integer.valueOf(-1),
+                                Boolean.FALSE,
+                                Boolean.FALSE,
+                                Integer.valueOf(0)
+                        );
+                        ok = true;
+                    }
+                }
+                if (ok) {
+                    sentCount++;
+                    DebugManager.logEvent("SPLIT_OSD", "Sent " + action + " -> " + RIGHT_SCREEN_PKG + " (#" + sentCount + ")");
+                }
+                return ok;
+            } catch (Throwable t) {
+                DebugManager.logEvent("SPLIT_OSD", "sendTargetedBroadcast failed: " + t.getClass().getSimpleName());
+                return false;
+            }
+        }
+
+        private static void runLoop() {
+            long bootStartMs = System.currentTimeMillis();
+            boolean bootReassert4s = false;
+            boolean bootReassert12s = false;
+            long lastKeepaliveMs = 0L;
+
+            if (enabled) {
+                sendTargetedBroadcast(true);
+                lastKeepaliveMs = System.currentTimeMillis();
+            }
+
+            while (true) {
+                ensureHideReceiverRegistered();
+                boolean doSend = false;
+                boolean sendBlockState = false;
+                synchronized (LOCK) {
+                    long now = System.currentTimeMillis();
+                    if (immediatePending) {
+                        immediatePending = false;
+                        nextActionAtMs = 0L;
+                        doSend = true;
+                        sendBlockState = enabled;
+                        lastKeepaliveMs = now;
+                    } else if (enabled) {
+                        if (nextActionAtMs > 0L && now >= nextActionAtMs) {
+                            nextActionAtMs = 0L;
+                            doSend = true;
+                            sendBlockState = true;
+                            lastKeepaliveMs = now;
+                        } else if (!bootReassert4s && (now - bootStartMs) >= 4000L) {
+                            bootReassert4s = true;
+                            doSend = true;
+                            sendBlockState = true;
+                            lastKeepaliveMs = now;
+                        } else if (!bootReassert12s && (now - bootStartMs) >= 12000L) {
+                            bootReassert12s = true;
+                            doSend = true;
+                            sendBlockState = true;
+                            lastKeepaliveMs = now;
+                        } else if ((now - lastKeepaliveMs) >= KEEPALIVE_MS) {
+                            doSend = true;
+                            sendBlockState = true;
+                            lastKeepaliveMs = now;
+                        }
+                    }
+
+                    if (!doSend) {
+                        long waitMs = 15000L;
+                        if (enabled) {
+                            long now2 = System.currentTimeMillis();
+                            if (nextActionAtMs > 0L) {
+                                waitMs = Math.max(10L, Math.min(waitMs, nextActionAtMs - now2));
+                            } else if (!bootReassert4s) {
+                                waitMs = Math.max(50L, Math.min(waitMs, (bootStartMs + 4000L) - now2));
+                            } else if (!bootReassert12s) {
+                                waitMs = Math.max(50L, Math.min(waitMs, (bootStartMs + 12000L) - now2));
+                            } else {
+                                waitMs = Math.max(1000L, Math.min(waitMs, (lastKeepaliveMs + KEEPALIVE_MS) - now2));
+                            }
+                        }
+                        try {
+                            LOCK.wait(waitMs);
+                        } catch (InterruptedException ignored) {
+                        }
+                    }
+                }
+                if (doSend) {
+                    sendTargetedBroadcast(sendBlockState);
+                }
+            }
+        }
+    }
+
     // TURZX USB secondary monitor constants (9.2" 0x0092 1920x462, 8.8" 0x0088 1920x480, 12.3" 0x0123 1920x720)
     public static final int TURZX_USB_VID = 0x1CBE;
     public static final int TURZX_USB_PID_92 = 0x0092;
@@ -402,6 +670,7 @@ public class TurzxMonitorMain {
         public int telemetryPollMs = 100;
         public String commaIp = "";
         public boolean autoUpdate = true;
+        public boolean blockSplitOsd = false;        // Pre-block stock RightScreenHome media/climate split OSD
         public int x = 24;
         public int y = 64;
     }
@@ -751,6 +1020,7 @@ public class TurzxMonitorMain {
         } catch (Throwable ignored) {
         }
         TurzxOverlayController.init(installDir);
+        SplitOsdBlocker.start(TurzxOverlayController.getConfig().blockSplitOsd);
         TurzxUsbDriver.startUsbPusherLoop(installDir);
         HotkeyWatcher.start();
         OtaUpdateManager.startAutoUpdateWorker(installDir);
@@ -7349,6 +7619,24 @@ public class TurzxMonitorMain {
         }
     }
 
+    public static final class NaviKbHideReceiverBridge extends android.content.IIntentReceiver.Stub {
+        @Override
+        public void performReceive(
+                android.content.Intent intent,
+                int resultCode,
+                String data,
+                android.os.Bundle extras,
+                boolean ordered,
+                boolean sticky,
+                int sendingUser
+        ) {
+            SplitOsdBlocker.onNaviKeyboardHideBroadcast();
+            if (ordered && !sticky) {
+                TelemetryCollector.finishOrderedBroadcastReceiver(this, resultCode, data, extras);
+            }
+        }
+    }
+
     public static final class EHorizonTracker {
         private static final int BLK_NONE = 0;
         private static final int BLK_POS = 1;
@@ -10415,6 +10703,16 @@ public class TurzxMonitorMain {
                             String jsonResp = "{\"ok\":true,\"triggered\":true,\"status\":\""
                                     + escapeJson(OtaUpdateManager.getStatusText()) + "\"}";
                             writeHttpResponse(os, "200 OK", "application/json; charset=utf-8", jsonResp.getBytes(UTF8));
+                        } else if (path.startsWith("/split-osd")) {
+                            if (path.contains("block=1") || path.contains("block=true")) {
+                                TurzxOverlayController.setBlockSplitOsd(true);
+                            } else if (path.contains("block=0") || path.contains("block=false")) {
+                                TurzxOverlayController.setBlockSplitOsd(false);
+                            }
+                            String jsonResp = "{\"ok\":true,\"blockSplitOsd\":" + TurzxOverlayController.getConfig().blockSplitOsd
+                                    + ",\"sent\":" + SplitOsdBlocker.getSentCount()
+                                    + ",\"reasserts\":" + SplitOsdBlocker.getReassertCount() + "}";
+                            writeHttpResponse(os, "200 OK", "application/json; charset=utf-8", jsonResp.getBytes(UTF8));
                         } else {
                             File htmlFile = new File(TurzxOverlayController.getInstallDir(), "web/turzx_92_mockup.html");
                             byte[] htmlBytes = htmlFile.isFile()
@@ -10787,6 +11085,8 @@ public class TurzxMonitorMain {
         static final int TAB_VEHICLE = 0, TAB_DISPLAY = 1, TAB_PERF = 2, TAB_SYSTEM = 3;
         /** Pseudo tuning row for the auto-update switch (saved to monitor.conf at once, not a LiveTuning value). */
         static final int ROW_AUTO_UPDATE = 100;
+        /** Pseudo tuning row for pre-blocking stock RightScreenHome media/climate split OSD. */
+        static final int ROW_BLOCK_SPLIT_OSD = 101;
         private static final long REFRESH_MS = 500L;
         /** Last tab opened; kept while the daemon runs so the dashboard reopens where it was left. */
         static volatile int currentTab = TAB_VEHICLE;
@@ -11917,6 +12217,10 @@ public class TurzxMonitorMain {
             String[] pollLabels = new String[LiveTuning.POLL_MS_STEPS.length];
             for (int i = 0; i < pollLabels.length; i++) pollLabels[i] = String.valueOf(LiveTuning.POLL_MS_STEPS[i]);
             addLabeled(u, g2, "데이터 수집 주기 (ms)", segmented(u, 4, pollLabels, LiveTuning.POLL_MS_STEPS, 19f), 14);
+            addDivider(u, g2, 12);
+            u.add(g2, u.text("순정 헤드유닛", 17f, pal.accent, true), u.m(u.lp(-1, -2), 0, 10, 0, 2));
+            addSwitchRow(u, g2, "분할 팝업 차단", ROW_BLOCK_SPLIT_OSD);
+            u.add(g2, u.text("미디어·공조 임시 분할화면 사전 차단", 16f, pal.muted, false), u.m(u.lp(-1, -2), 0, 2, 0, 0));
             u.add(row, g2, u.m(u.lpw(0, -1, 1f), 14, 0, 0, 0));
 
             Object g3 = card(u, null);
@@ -12234,7 +12538,12 @@ public class TurzxMonitorMain {
         /** Current value of a tuning row as the segmented / switch controls compare it. */
         static int tuningValue(int row) {
             if (row == ROW_AUTO_UPDATE) return config.autoUpdate ? 1 : 0;
+            if (row == ROW_BLOCK_SPLIT_OSD) return config.blockSplitOsd ? 1 : 0;
             return LiveTuning.currentValue(row);
+        }
+
+        public static void setBlockSplitOsd(boolean on) {
+            applySelection(ROW_BLOCK_SPLIT_OSD, on ? 1 : 0);
         }
 
         /** A segment / switch was tapped: LiveTuning rows apply at once (saved by [저장]); auto-update saves now. */
@@ -12244,6 +12553,12 @@ public class TurzxMonitorMain {
                 saveMonitorConfig(configFile, config);
                 DebugManager.logEvent("OTA", "Auto update " + (config.autoUpdate ? "enabled" : "disabled") + " from the dashboard");
                 showBannerMessage(config.autoUpdate ? "자동 업데이트 켬" : "자동 업데이트 끔", 3000L);
+            } else if (row == ROW_BLOCK_SPLIT_OSD) {
+                config.blockSplitOsd = value != 0;
+                if (configFile != null) saveMonitorConfig(configFile, config);
+                SplitOsdBlocker.setEnabled(config.blockSplitOsd);
+                DebugManager.logEvent("SPLIT_OSD", "Pre-block " + (config.blockSplitOsd ? "enabled" : "disabled") + " from dashboard");
+                showBannerMessage(config.blockSplitOsd ? "순정 분할 팝업 차단 켬" : "순정 분할 팝업 차단 끔", 3000L);
             } else {
                 LiveTuning.select(row, value);
             }
@@ -14278,6 +14593,7 @@ public class TurzxMonitorMain {
                         .append(", telemetry_poll_ms=").append(cfg.telemetryPollMs)
                         .append(", comma_ip=").append(cfg.commaIp)
                         .append(", auto_update=").append(cfg.autoUpdate)
+                        .append(", block_split_osd=").append(cfg.blockSplitOsd)
                         .append(", pos=(").append(cfg.x).append(",").append(cfg.y).append(")\n");
             }
 
@@ -16577,6 +16893,7 @@ public class TurzxMonitorMain {
         sb.append(",\"theme\":\"").append(LampProbe.isLightTheme(LiveTuning.hudThemeMode) ? "light" : "dark").append("\"");
         sb.append(",\"themeMode\":\"").append(LiveTuning.hudThemeMode == THEME_DARK ? "dark" : (LiveTuning.hudThemeMode == THEME_LIGHT ? "light" : "auto")).append("\"");
         sb.append(",\"trafficMode\":\"").append(LiveTuning.trafficMode == TRAFFIC_WIDE ? "wide" : "clean").append("\"");
+        sb.append(",\"blockSplitOsd\":").append(TurzxOverlayController.getConfig().blockSplitOsd);
         sb.append(String.format(Locale.US, ",\"soc\":%.1f,\"bmsSoc\":%.1f,\"soh\":%.1f,\"remainKwh\":%.2f",
                 ev.getEffectiveSocPct(), ev.bmsSocPct, ev.sohPct, ev.remainEnergyKwh));
         sb.append(String.format(Locale.US, ",\"dteKm\":%d,\"dteOffDeltaKm\":%d,\"avgEcon\":%.1f",
@@ -18389,6 +18706,7 @@ public class TurzxMonitorMain {
                 else if ("telemetry_poll_ms".equals(k)) cfg.telemetryPollMs = Math.max(50, Math.min(2000, parseIntSafe(v, 100)));
                 else if ("comma_ip".equals(k)) cfg.commaIp = v;
                 else if ("auto_update".equals(k)) cfg.autoUpdate = !"0".equals(v) && !"false".equalsIgnoreCase(v);
+                else if ("block_split_osd".equals(k)) cfg.blockSplitOsd = "1".equals(v) || "true".equalsIgnoreCase(v);
                 else if ("x".equals(k)) cfg.x = parseIntSafe(v, 24);
                 else if ("y".equals(k)) cfg.y = parseIntSafe(v, 64);
             }
@@ -18442,6 +18760,7 @@ public class TurzxMonitorMain {
                     + "telemetry_poll_ms=" + cfg.telemetryPollMs + "\n"
                     + "comma_ip=" + (cfg.commaIp != null ? cfg.commaIp : "") + "\n"
                     + "auto_update=" + (cfg.autoUpdate ? 1 : 0) + "\n"
+                    + "block_split_osd=" + (cfg.blockSplitOsd ? 1 : 0) + "\n"
                     + "x=" + cfg.x + "\n"
                     + "y=" + cfg.y + "\n"
                     + "config_rev=" + CONFIG_REV + "\n";
@@ -20853,6 +21172,37 @@ public class TurzxMonitorMain {
                 && (eqPkt[4] & 0xFF) == 3 && (eqPkt[5] & 0xFF) == 16
                 && (eqPkt[6] & 0xFF) == 0x34 && (eqPkt[7] & 0xFF) == 0x12 && eqPkt[23] == eqOut[15],
                 "AudioSpectrumProbe HKEQ 24B UDP packet format");
+
+        // 7) SplitOsdBlocker constants, config persistence & dashboard row state
+        assertTrue("com.mobis.splitscreen.right".equals(SplitOsdBlocker.RIGHT_SCREEN_PKG),
+                "SplitOsdBlocker targets RightScreenHome package only");
+        assertTrue("com.mobis.intent.action.navi_keyboard_show".equals(SplitOsdBlocker.resolveTargetAction(true))
+                && "com.mobis.intent.action.navi_keyboard_hide".equals(SplitOsdBlocker.resolveTargetAction(false)),
+                "SplitOsdBlocker resolveTargetAction matches RightScreenHome navi_keyboard intents");
+        MonitorConfig osdCfgDef = new MonitorConfig();
+        assertTrue(!osdCfgDef.blockSplitOsd, "blockSplitOsd defaults to false");
+        File tmpOsdConf = null;
+        try {
+            tmpOsdConf = File.createTempFile("turzx_osd_conf_", ".conf");
+            osdCfgDef.blockSplitOsd = true;
+            saveMonitorConfig(tmpOsdConf, osdCfgDef);
+            MonitorConfig osdLoaded1 = loadMonitorConfig(tmpOsdConf);
+            assertTrue(osdLoaded1.blockSplitOsd, "monitor.conf persists block_split_osd=1");
+            osdLoaded1.blockSplitOsd = false;
+            saveMonitorConfig(tmpOsdConf, osdLoaded1);
+            MonitorConfig osdLoaded0 = loadMonitorConfig(tmpOsdConf);
+            assertTrue(!osdLoaded0.blockSplitOsd, "monitor.conf persists block_split_osd=0");
+        } catch (java.io.IOException ioe) {
+            throw new RuntimeException("SplitOsdBlocker config temp file test failed", ioe);
+        } finally {
+            if (tmpOsdConf != null) tmpOsdConf.delete();
+        }
+        TurzxOverlayController.config.blockSplitOsd = true;
+        assertTrue(TurzxOverlayController.tuningValue(TurzxOverlayController.ROW_BLOCK_SPLIT_OSD) == 1,
+                "dashboard ROW_BLOCK_SPLIT_OSD reflects true");
+        TurzxOverlayController.config.blockSplitOsd = false;
+        assertTrue(TurzxOverlayController.tuningValue(TurzxOverlayController.ROW_BLOCK_SPLIT_OSD) == 0,
+                "dashboard ROW_BLOCK_SPLIT_OSD reflects false");
 
         System.out.println("[TurzxMonitor] All TURZX DES-CBC USB + Chromium 1:1 HUD Assets + 4-Domain Telemetry + CVS1 + DATC + Media + GitHub OTA + DebugManager self-tests passed.");
     }
