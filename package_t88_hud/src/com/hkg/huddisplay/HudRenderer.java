@@ -256,6 +256,24 @@ public final class HudRenderer {
     public boolean isVirtualIntersectionEnabled() {
         return virtualIntersectionEnabled;
     }
+
+    private volatile boolean carrotVisionActive = false;
+    private volatile String carrotVisionBanner = "";
+    private int cvScrimBg = 0;
+    private float cvScrimX0 = -1f, cvScrimY0 = -1f, cvScrimY1 = -1f;
+    private LinearGradient cvScrimTop, cvScrimBot;
+
+    public void setCarrotVisionActive(boolean active) {
+        this.carrotVisionActive = active;
+    }
+
+    public boolean isCarrotVisionActive() {
+        return carrotVisionActive;
+    }
+
+    public void setCarrotVisionBanner(String text) {
+        this.carrotVisionBanner = text != null ? text : "";
+    }
     private float smoothKw = 0f;
     private float smoothRpm = 0f;
     private boolean smoothInit = false;
@@ -1438,6 +1456,12 @@ public final class HudRenderer {
         boolean anyDoor = hasAnyOpenDoor();
         boolean driveOrbit = external3dCar && isDriveOrbitActive();
         boolean anyBlinker = s.leftBlinker || s.rightBlinker || turnLeftAnim > 0.01f || turnRightAnim > 0.01f;
+        if (carrotVisionActive && vz != null) {
+            drawCarrotVisionScrims(c, vz);
+            if (isBorderlessStyle()) {
+                drawVizEdgeDissolve(c, vz);
+            }
+        }
         if (vz != null && (blindLeftFade > 0.01f || blindRightFade > 0.01f)) {
             drawBlindspotOverlay(c, vz);
         }
@@ -1456,6 +1480,9 @@ public final class HudRenderer {
         }
         if (vz != null && drivingGear) {
             drawPdwAlertBanner(c, s, vz);
+        }
+        if (!carrotVisionActive && vz != null && carrotVisionBanner != null && !carrotVisionBanner.isEmpty()) {
+            drawCarrotVisionBanner(c, vz, carrotVisionBanner);
         }
         if (showStatusPill || (!demoMode && !s.hubConnected)) {
             drawStatusPill(c, s, fps, demoMode);
@@ -1924,6 +1951,58 @@ public final class HudRenderer {
         c.drawCircle(px - 10f, py + 1.5f, 4.5f, pFill);
         pStatus.setColor(themeColor(0xFF8E9099, lightTheme));
         c.drawText(txt, px, py + 6.5f, pStatus);
+    }
+
+    private void drawCarrotVisionScrims(Canvas c, float[] vz) {
+        int baseRgb = lightTheme ? 0x00F1F5F9 : 0x00000000;
+        float x0 = vz[0], y0 = vz[1], x1 = vz[0] + vz[2], y1 = vz[1] + vz[3];
+        if (cvScrimTop == null || cvScrimBg != baseRgb || cvScrimX0 != x0 || cvScrimY0 != y0 || cvScrimY1 != y1) {
+            cvScrimBg = baseRgb;
+            cvScrimX0 = x0;
+            cvScrimY0 = y0;
+            cvScrimY1 = y1;
+            int topStart = (lightTheme ? 0x8C000000 : 0x99000000) | baseRgb;
+            int topMid = (lightTheme ? 0x38000000 : 0x42000000) | baseRgb;
+            int botEnd = (lightTheme ? 0x8C000000 : 0xA6000000) | baseRgb;
+            cvScrimTop = new LinearGradient(0f, y0, 0f, y0 + 165f,
+                    new int[]{topStart, topMid, baseRgb}, new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP);
+            cvScrimBot = new LinearGradient(0f, y1 - 80f, 0f, y1,
+                    new int[]{baseRgb, botEnd}, new float[]{0f, 1f}, Shader.TileMode.CLAMP);
+        }
+        int scClip = c.save();
+        float vrad = vz.length > 4 ? vz[4] : 28f;
+        rf.set(x0, y0, x1, y1);
+        path.reset();
+        path.addRoundRect(rf, vrad, vrad, Path.Direction.CW);
+        c.clipPath(path);
+        pFill.setShader(cvScrimTop);
+        c.drawRect(x0, y0, x1, y0 + 165f, pFill);
+        pFill.setShader(cvScrimBot);
+        c.drawRect(x0, y1 - 80f, x1, y1, pFill);
+        pFill.setShader(null);
+        c.restoreToCount(scClip);
+    }
+
+    private void drawCarrotVisionBanner(Canvas c, float[] vz, String msg) {
+        pStatus.setTypeface(Typeface.DEFAULT_BOLD);
+        pStatus.setTextSize(13f);
+        float tw = pStatus.measureText(msg);
+        float bw = tw + 30f;
+        float bh = 26f;
+        float bx0 = vz[0] + vz[2] * 0.50f - bw * 0.5f;
+        float by0 = vz[1] + 44f;
+        roundRect(c, bx0, by0, bx0 + bw, by0 + bh, 13f, lightTheme ? 0xDDFFFFFF : 0xCC111622);
+        pStroke.setColor(lightTheme ? 0xFFCBD5E1 : 0xFF334155);
+        pStroke.setStrokeWidth(1.2f);
+        rf.set(bx0, by0, bx0 + bw, by0 + bh);
+        c.drawRoundRect(rf, 13f, 13f, pStroke);
+        int dotCol = msg.contains("409") || msg.contains("실패") || msg.contains("미응답") || msg.contains("오류")
+                ? 0xFFF59E0B : 0xFF38BDF8;
+        pFill.setShader(null);
+        pFill.setColor(dotCol);
+        c.drawCircle(bx0 + 11f, by0 + bh * 0.5f, 3.6f, pFill);
+        pStatus.setColor(lightTheme ? 0xFF1E293B : 0xFFE2E8F0);
+        c.drawText(msg, bx0 + 20f, by0 + 17.5f, pStatus);
     }
 
     // ---- Driving & Parked 3D Visualization ----

@@ -55,6 +55,8 @@ public final class MainActivity extends Activity {
     public static final String KEY_CAR3D_COLOR = "car3d_color";
     public static final String KEY_TRAFFIC_MODE = "traffic_mode";
     public static final String KEY_VIRTUAL_INTERSECTION = "virtual_intersection";
+    public static final String KEY_CARROT_VISION = "carrot_vision_enabled";
+    public static final String KEY_CARROT_VISION_TAKEOVER = "carrot_vision_takeover";
     public static final String KEY_AUTO_UPDATE = "auto_update";
     public static final String KEY_UPDATE_REPO = "update_repo";
     public static final String KEY_UPDATE_BRANCH = "update_branch";
@@ -65,13 +67,16 @@ public final class MainActivity extends Activity {
 
     private FrameLayout rootLayout;
     private FrameLayout.LayoutParams vizBgLp;
+    private FrameLayout.LayoutParams visionLp;
     private FrameLayout.LayoutParams carLp;
     private FrameLayout.LayoutParams overlayLp;
     private HudView hudView;
     private HudVizBgView vizBgView;
+    private CarrotVisionView carrotVisionView;
     private Car3dView car3dView;
     private HudOverlayView overlayView;
     private TelemetryClient telemetryClient;
+    private CarrotVisionClient carrotVisionClient;
     private HudDebugWebServer debugWebServer;
     private AppUpdater appUpdater;
     private SharedPreferences prefs;
@@ -83,6 +88,16 @@ public final class MainActivity extends Activity {
     private long lastResumeUptimeMs = 0L;
     private long lastPauseUptimeMs = 0L;
     private long lastSwitchToLauncherMs = 0L;
+    private final Runnable commaIpSyncRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (isFinishing()) return;
+            if (carrotVisionClient != null && telemetryClient != null) {
+                carrotVisionClient.setCommaIp(telemetryClient.getActiveCommaIp());
+            }
+            uiHandler.postDelayed(this, 1000L);
+        }
+    };
     private final Runnable autoUpdateRunnable = new Runnable() {
         @Override
         public void run() {
@@ -128,11 +143,14 @@ public final class MainActivity extends Activity {
         hudView = new HudView(this);
         hudView.setBackgroundColor(Color.BLACK);
         vizBgView = new HudVizBgView(this, hudView.getRenderer());
+        carrotVisionView = new CarrotVisionView(this);
+        carrotVisionView.setVisibility(View.INVISIBLE);
         car3dView = new Car3dView(this);
         overlayView = new HudOverlayView(this, hudView.getRenderer());
         overlayView.setCar3dView(car3dView);
 
         hudView.setVizBgView(vizBgView);
+        hudView.setCarrotVisionView(carrotVisionView);
         hudView.setCar3dView(car3dView);
         hudView.setOverlayView(overlayView);
 
@@ -162,6 +180,13 @@ public final class MainActivity extends Activity {
         vizBgView.setClipToOutline(true);
         root.addView(vizBgView, vizBgLp);
 
+        visionLp = new FrameLayout.LayoutParams(864, 576, Gravity.TOP | Gravity.START);
+        visionLp.leftMargin = 16;
+        visionLp.topMargin = 16;
+        carrotVisionView.setOutlineProvider(vizOutline);
+        carrotVisionView.setClipToOutline(true);
+        root.addView(carrotVisionView, visionLp);
+
         carLp = new FrameLayout.LayoutParams(864, 576, Gravity.TOP | Gravity.START);
         carLp.leftMargin = 16;
         carLp.topMargin = 16;
@@ -179,6 +204,14 @@ public final class MainActivity extends Activity {
         setContentView(root);
 
         telemetryClient = new TelemetryClient(this);
+        carrotVisionClient = new CarrotVisionClient(this, prefs, carrotVisionView, status -> {
+            uiHandler.post(() -> {
+                if (hudView != null && !isFinishing()) {
+                    hudView.forceDashboardRefresh();
+                }
+            });
+        });
+        hudView.setCarrotVisionClient(carrotVisionClient);
         appUpdater = new AppUpdater(this);
         AppUpdater.setInstallStatusListener((status, message) -> uiHandler.post(() -> {
             if (isFinishing()) return;
@@ -191,7 +224,8 @@ public final class MainActivity extends Activity {
             @Override
             public void onApplyAppConfig(final String mode, final Integer theme, final Integer hudStyle,
                                          final Integer eqStyle, final Integer pt, final Boolean car3d, final Integer carColor,
-                                         final Boolean statusPill, final Integer trafficMode, final Boolean virtualIntersection) {
+                                         final Boolean statusPill, final Integer trafficMode, final Boolean virtualIntersection,
+                                         final Boolean carrotVision, final Boolean carrotVisionTakeover) {
                 uiHandler.post(new Runnable() {
                     @Override
                     public void run() {
@@ -234,6 +268,14 @@ public final class MainActivity extends Activity {
                         }
                         if (virtualIntersection != null) {
                             ed.putBoolean(KEY_VIRTUAL_INTERSECTION, virtualIntersection.booleanValue());
+                            changed = true;
+                        }
+                        if (carrotVision != null) {
+                            ed.putBoolean(KEY_CARROT_VISION, carrotVision.booleanValue());
+                            changed = true;
+                        }
+                        if (carrotVisionTakeover != null) {
+                            ed.putBoolean(KEY_CARROT_VISION_TAKEOVER, carrotVisionTakeover.booleanValue());
                             changed = true;
                         }
                         if (changed) ed.apply();
@@ -301,6 +343,13 @@ public final class MainActivity extends Activity {
                     int tm = prefs.getInt(KEY_TRAFFIC_MODE, HudState.TRAFFIC_CLEAN);
                     app.put("trafficMode", tm == HudState.TRAFFIC_WIDE ? "wide" : "clean");
                     app.put("virtualIntersection", prefs.getBoolean(KEY_VIRTUAL_INTERSECTION, true));
+                    app.put("carrotVision", prefs.getBoolean(KEY_CARROT_VISION, false));
+                    app.put("carrotVisionTakeover", prefs.getBoolean(KEY_CARROT_VISION_TAKEOVER, false));
+                    if (carrotVisionClient != null) {
+                        CarrotVisionClient.Status cvSt = carrotVisionClient.getStatus();
+                        app.put("carrotVisionLive", cvSt.live);
+                        app.put("carrotVisionStatus", cvSt.badgeText());
+                    }
                 } catch (Throwable ignored) {
                 }
                 return app;
@@ -345,6 +394,7 @@ public final class MainActivity extends Activity {
         debugWebServer.start();
         applyImmersiveUi();
         uiHandler.postDelayed(autoUpdateRunnable, AUTO_UPDATE_INITIAL_DELAY_MS);
+        uiHandler.postDelayed(commaIpSyncRunnable, 1000L);
     }
 
     @Override
@@ -443,6 +493,14 @@ public final class MainActivity extends Activity {
             ed.putBoolean(KEY_VIRTUAL_INTERSECTION, intent.getBooleanExtra("virtual_intersection", true));
             changed = true;
         }
+        if (intent.hasExtra("carrot_vision")) {
+            ed.putBoolean(KEY_CARROT_VISION, intent.getBooleanExtra("carrot_vision", false));
+            changed = true;
+        }
+        if (intent.hasExtra("carrot_vision_takeover")) {
+            ed.putBoolean(KEY_CARROT_VISION_TAKEOVER, intent.getBooleanExtra("carrot_vision_takeover", false));
+            changed = true;
+        }
         if (changed) ed.apply();
     }
 
@@ -459,6 +517,8 @@ public final class MainActivity extends Activity {
         int carColor = prefs.getInt(KEY_CAR3D_COLOR, 0);
         int trafficMode = prefs.getInt(KEY_TRAFFIC_MODE, HudState.TRAFFIC_CLEAN);
         boolean virtualIntersection = prefs.getBoolean(KEY_VIRTUAL_INTERSECTION, true);
+        boolean carrotVision = prefs.getBoolean(KEY_CARROT_VISION, false);
+        boolean carrotVisionTakeover = prefs.getBoolean(KEY_CARROT_VISION_TAKEOVER, false);
         String hubIp = prefs.getString(KEY_HUB_IP, "");
         String commaIp = prefs.getString(KEY_COMMA_IP, "");
         boolean commaDirect = prefs.getBoolean(KEY_COMMA_DIRECT, true);
@@ -472,6 +532,7 @@ public final class MainActivity extends Activity {
         }
         boolean clipClassic = (hudStyle == HudState.STYLE_CLASSIC);
         if (vizBgView != null) vizBgView.setClipToOutline(clipClassic);
+        if (carrotVisionView != null) carrotVisionView.setClipToOutline(clipClassic);
         if (car3dView != null) car3dView.setClipToOutline(clipClassic);
         updateVizBounds();
         if (car3dView != null) {
@@ -480,6 +541,11 @@ public final class MainActivity extends Activity {
         }
         if (telemetryClient != null) {
             telemetryClient.configure(hubIp, commaIp, commaDirect, demo);
+        }
+        if (carrotVisionClient != null) {
+            String activeComma = !commaIp.trim().isEmpty() ? commaIp.trim()
+                    : (telemetryClient != null ? telemetryClient.getActiveCommaIp() : "");
+            carrotVisionClient.configure(carrotVision, carrotVisionTakeover, demo || manualModeActive, false, activeComma);
         }
         if (appUpdater != null) {
             String repo = prefs.getString(KEY_UPDATE_REPO, AppUpdater.DEFAULT_REPO);
@@ -510,6 +576,14 @@ public final class MainActivity extends Activity {
             vizBgLp.height = nh;
             vizBgView.requestLayout();
             vizBgView.invalidateOutline();
+            if (visionLp != null && carrotVisionView != null) {
+                visionLp.leftMargin = nx;
+                visionLp.topMargin = ny;
+                visionLp.width = nw;
+                visionLp.height = nh;
+                carrotVisionView.requestLayout();
+                carrotVisionView.invalidateOutline();
+            }
             carLp.leftMargin = nx;
             carLp.topMargin = ny;
             carLp.width = nw;
@@ -532,6 +606,9 @@ public final class MainActivity extends Activity {
         if (car3dView != null && prefs != null) {
             car3dView.setRenderPaused(!prefs.getBoolean(KEY_CAR3D, true));
         }
+        if (carrotVisionClient != null) {
+            carrotVisionClient.onResume();
+        }
         if (pendingPermissionInstall && appUpdater != null) {
             File apk = appUpdater.getPendingInstallApk();
             if (apk != null && apk.isFile()) {
@@ -553,6 +630,7 @@ public final class MainActivity extends Activity {
         isResumedNow = false;
         lastPauseUptimeMs = SystemClock.uptimeMillis();
         if (car3dView != null) car3dView.setRenderPaused(true);
+        if (carrotVisionClient != null) carrotVisionClient.onPause();
         super.onPause();
     }
 
@@ -577,6 +655,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         uiHandler.removeCallbacks(autoUpdateRunnable);
+        uiHandler.removeCallbacks(commaIpSyncRunnable);
         if (activeSettingsDialog != null && activeSettingsDialog.isShowing()) {
             try {
                 activeSettingsDialog.dismiss();
@@ -586,6 +665,7 @@ public final class MainActivity extends Activity {
         }
         AppUpdater.setInstallStatusListener(null);
         if (debugWebServer != null) debugWebServer.stop();
+        if (carrotVisionClient != null) carrotVisionClient.release();
         if (telemetryClient != null) telemetryClient.stop();
         super.onDestroy();
     }
@@ -784,6 +864,15 @@ public final class MainActivity extends Activity {
             @Override
             public HudState snapshotTelemetry() {
                 return telemetryClient != null ? telemetryClient.snapshot() : new HudState();
+            }
+
+            @Override
+            public String carrotVisionStatusText() {
+                if (carrotVisionClient == null) return "미초기화";
+                CarrotVisionClient.Status st = carrotVisionClient.getStatus();
+                if (!st.enabled) return "꺼짐 (OFF)";
+                String b = st.badgeText();
+                return b.isEmpty() ? "대기 중" : b;
             }
 
             @Override

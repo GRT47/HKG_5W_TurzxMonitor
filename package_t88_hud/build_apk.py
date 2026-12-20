@@ -40,6 +40,13 @@ CAR3D_MJS = HERE / "simplify_meshopt.mjs"
 CAR3D_GLTF = REPO_ROOT / "3d" / "scene.gltf"
 CAR3D_BIN = REPO_ROOT / "3d" / "scene.bin"
 CAR3D_CACHE = BUILD_DIR / "car3d" / "niro_ev.c3d"
+DEPS_DIR = BUILD_DIR / "deps"
+WEBRTC_VERSION = "150.7871.10"
+WEBRTC_AAR_URL = f"https://repo1.maven.org/maven2/io/github/webrtc-sdk/android/{WEBRTC_VERSION}/android-{WEBRTC_VERSION}.aar"
+WEBRTC_AAR_SHA256 = "a7fce0bd117e52e7dcf5f89a8a706ff4b7c03fb54f496fb404a03f87b215e343"
+WEBRTC_AAR_PATH = DEPS_DIR / f"webrtc-{WEBRTC_VERSION}.aar"
+WEBRTC_CLASSES_JAR = DEPS_DIR / "webrtc-classes.jar"
+WEBRTC_DEFAULT_ABIS = ("arm64-v8a", "armeabi-v7a")
 
 PUBLIC_SANS_FONTS = {
     "PublicSans-Bold.ttf": "https://fonts.gstatic.com/s/publicsans/v21/ijwGs572Xtc6ZYQws9YVwllKVG8qX1oyOymu8Z65ww.ttf",
@@ -310,9 +317,38 @@ def write_update_json(version_code: int, version_name: str, apk_path: Path, repo
     return out
 
 
+def ensure_webrtc_deps(abis: tuple[str, ...]) -> tuple[Path, list[tuple[str, Path]]]:
+    DEPS_DIR.mkdir(parents=True, exist_ok=True)
+    need_dl = not WEBRTC_AAR_PATH.is_file()
+    if not need_dl and sha256_file(WEBRTC_AAR_PATH) != WEBRTC_AAR_SHA256:
+        print(f"WebRTC AAR hash mismatch, re-downloading {WEBRTC_AAR_PATH.name}...")
+        need_dl = True
+    if need_dl:
+        print(f"Downloading WebRTC Android SDK {WEBRTC_VERSION}...")
+        req = urllib.request.Request(WEBRTC_AAR_URL, headers={"User-Agent": "Mozilla/5.0"})
+        WEBRTC_AAR_PATH.write_bytes(urllib.request.urlopen(req, timeout=120).read())
+        actual = sha256_file(WEBRTC_AAR_PATH)
+        if actual != WEBRTC_AAR_SHA256:
+            raise RuntimeError(f"WebRTC AAR SHA-256 mismatch: expected {WEBRTC_AAR_SHA256}, got {actual}")
+
+    native_libs: list[tuple[str, Path]] = []
+    with zipfile.ZipFile(WEBRTC_AAR_PATH, "r") as zf:
+        WEBRTC_CLASSES_JAR.write_bytes(zf.read("classes.jar"))
+        for abi in abis:
+            member = f"jni/{abi}/libjingle_peerconnection_so.so"
+            if member not in zf.namelist():
+                raise RuntimeError(f"ABI {abi} not found in {WEBRTC_AAR_PATH.name}")
+            dst = DEPS_DIR / "jni" / abi / "libjingle_peerconnection_so.so"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(zf.read(member))
+            native_libs.append((abi, dst))
+    print(f"Prepared WebRTC SDK {WEBRTC_VERSION} (ABIs: {', '.join(abis)})")
+    return WEBRTC_CLASSES_JAR, native_libs
+
+
 def build(install: bool = False, version: str | None = None, version_code: int | None = None,
           do_write_update_json: bool = False, repo: str = "GRT47/HKG_5W_TurzxMonitor",
-          tag: str | None = None, notes: str = "") -> Path:
+          tag: str | None = None, notes: str = "", abis: tuple[str, ...] = WEBRTC_DEFAULT_ABIS) -> Path:
     v_code, v_name = update_manifest_version(version, version_code)
     sdk = find_sdk_root()
     platforms = sorted((sdk / "platforms").glob("android-*"), reverse=True)
@@ -331,6 +367,7 @@ def build(install: bool = False, version: str | None = None, version_code: int |
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     stage_assets()
+    webrtc_jar, webrtc_native_libs = ensure_webrtc_deps(abis)
 
     if CLASSES_DIR.exists():
         shutil.rmtree(CLASSES_DIR)
@@ -339,8 +376,10 @@ def build(install: bool = False, version: str | None = None, version_code: int |
         shutil.rmtree(DEX_DIR)
     DEX_DIR.mkdir(parents=True, exist_ok=True)
 
+    cp_sep = os.pathsep
+    javac_cp = f"{android_jar}{cp_sep}{webrtc_jar}"
     java_srcs = sorted(str(p) for p in SRC_DIR.rglob("*.java"))
-    print(f"Compiling {len(java_srcs)} Java sources against {android_jar.name}...")
+    print(f"Compiling {len(java_srcs)} Java sources against {android_jar.name} + WebRTC {WEBRTC_VERSION}...")
     subprocess.run(
         [
             javac,
@@ -349,7 +388,7 @@ def build(install: bool = False, version: str | None = None, version_code: int |
             "-encoding",
             "UTF-8",
             "-cp",
-            str(android_jar),
+            javac_cp,
             "-d",
             str(CLASSES_DIR),
             *java_srcs,
@@ -368,6 +407,7 @@ def build(install: bool = False, version: str | None = None, version_code: int |
             "--output",
             str(DEX_DIR),
             *class_files,
+            str(webrtc_jar),
         ],
         check=True,
     )
@@ -401,6 +441,10 @@ def build(install: bool = False, version: str | None = None, version_code: int |
         zinfo = zipfile.ZipInfo("classes.dex", date_time=(2026, 1, 1, 0, 0, 0))
         zinfo.compress_type = zipfile.ZIP_DEFLATED
         zf.writestr(zinfo, dex_file.read_bytes())
+        for abi, so_path in webrtc_native_libs:
+            so_info = zipfile.ZipInfo(f"lib/{abi}/libjingle_peerconnection_so.so", date_time=(2026, 1, 1, 0, 0, 0))
+            so_info.compress_type = zipfile.ZIP_DEFLATED
+            zf.writestr(so_info, so_path.read_bytes())
 
     if ALIGNED_APK.exists():
         ALIGNED_APK.unlink()
@@ -485,7 +529,10 @@ if __name__ == "__main__":
     ap.add_argument("--repo", default="GRT47/HKG_5W_TurzxMonitor", help="GitHub repo slug (owner/repo)")
     ap.add_argument("--tag", default=None, help="GitHub release tag for update.json apkUrl (default hud-v<version>)")
     ap.add_argument("--notes", default="", help="Release notes text for update.json")
+    ap.add_argument("--abis", default=",".join(WEBRTC_DEFAULT_ABIS),
+                    help="Comma-separated native ABIs for WebRTC (default: arm64-v8a,armeabi-v7a)")
     args = ap.parse_args()
+    abi_list = tuple(a.strip() for a in args.abis.split(",") if a.strip())
     build(
         install=args.install,
         version=args.version,
@@ -494,4 +541,5 @@ if __name__ == "__main__":
         repo=args.repo,
         tag=args.tag,
         notes=args.notes,
+        abis=abi_list,
     )

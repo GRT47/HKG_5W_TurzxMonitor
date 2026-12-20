@@ -29,7 +29,7 @@ public final class HudDebugWebServer {
     public static final int PORT = 8768;
 
     public interface Listener {
-        void onApplyAppConfig(String mode, Integer theme, Integer hudStyle, Integer eqStyle, Integer pt, Boolean car3d, Integer carColor, Boolean statusPill, Integer trafficMode, Boolean virtualIntersection);
+        void onApplyAppConfig(String mode, Integer theme, Integer hudStyle, Integer eqStyle, Integer pt, Boolean car3d, Integer carColor, Boolean statusPill, Integer trafficMode, Boolean virtualIntersection, Boolean carrotVision, Boolean carrotVisionTakeover);
         void onManualStateUpdated();
         void onCameraPreset(String preset, float yawDeg, float pitchDeg);
         JSONObject readAppConfigJson();
@@ -467,6 +467,8 @@ public final class HudDebugWebServer {
         Boolean statusPill = j.has("statusPill") ? Boolean.valueOf(j.optBoolean("statusPill")) : null;
         Integer trafficMode = parseTrafficMode(j);
         Boolean virtualIntersection = j.has("virtualIntersection") ? Boolean.valueOf(j.optBoolean("virtualIntersection")) : null;
+        Boolean carrotVision = j.has("carrotVision") ? Boolean.valueOf(j.optBoolean("carrotVision")) : null;
+        Boolean carrotVisionTakeover = j.has("carrotVisionTakeover") ? Boolean.valueOf(j.optBoolean("carrotVisionTakeover")) : null;
 
         boolean simChanged = false;
         synchronized (lock) {
@@ -657,8 +659,8 @@ public final class HudDebugWebServer {
         }
 
         if (listener != null) {
-            if (mode != null || theme != null || hudStyle != null || eqStyle != null || pt != null || car3d != null || carColor != null || statusPill != null || trafficMode != null || virtualIntersection != null) {
-                listener.onApplyAppConfig(mode, theme, hudStyle, eqStyle, pt, car3d, carColor, statusPill, trafficMode, virtualIntersection);
+            if (mode != null || theme != null || hudStyle != null || eqStyle != null || pt != null || car3d != null || carColor != null || statusPill != null || trafficMode != null || virtualIntersection != null || carrotVision != null || carrotVisionTakeover != null) {
+                listener.onApplyAppConfig(mode, theme, hudStyle, eqStyle, pt, car3d, carColor, statusPill, trafficMode, virtualIntersection, carrotVision, carrotVisionTakeover);
             }
             if (simChanged) {
                 listener.onManualStateUpdated();
@@ -670,7 +672,7 @@ public final class HudDebugWebServer {
         synchronized (lock) {
             if ("live".equals(name)) {
                 manualMode = false;
-                if (listener != null) listener.onApplyAppConfig("live", null, null, null, null, null, null, null, null, null);
+                if (listener != null) listener.onApplyAppConfig("live", null, null, null, null, null, null, null, null, null, null, null);
                 return;
             }
             manualMode = true;
@@ -781,7 +783,7 @@ public final class HudDebugWebServer {
                 wantTheme = Integer.valueOf(HudState.THEME_DARK);
             }
             if (listener != null) {
-                listener.onApplyAppConfig("manual", wantTheme, null, null, wantPt, null, null, null, null, null);
+                listener.onApplyAppConfig("manual", wantTheme, null, null, wantPt, null, null, null, null, null, null, null);
                 listener.onManualStateUpdated();
             }
         }

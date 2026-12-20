@@ -190,6 +190,7 @@
         </div>
         <button class="btn sm" id="pillBtn" onclick="toggleBool('statusPill')">FPS 배지</button>
         <button class="btn sm" id="virtInterBtn" onclick="toggleBool('virtualIntersection')">가상 교차로</button>
+        <button class="btn sm" id="carrotVisionBtn" onclick="toggleBool('carrotVision')">당근비전</button>
       </div>
       <div>
         <div class="sub" style="margin-bottom:6px">3D 차체 색상</div>
@@ -704,6 +705,11 @@ function render() {
   document.querySelectorAll('#car3dSeg .btn').forEach(b => b.classList.toggle('active', (b.dataset.val === '1') === !!a.car3d));
   document.getElementById('pillBtn').classList.toggle('active', !!a.statusPill);
   document.getElementById('virtInterBtn').classList.toggle('active', a.virtualIntersection !== false);
+  const cvBtn = document.getElementById('carrotVisionBtn');
+  if (cvBtn) {
+    cvBtn.classList.toggle('active', !!a.carrotVision);
+    cvBtn.title = a.carrotVisionStatus || '';
+  }
   document.querySelectorAll('#colorSwatches .swatch').forEach(el => el.classList.toggle('active', +el.dataset.col === a.carColor));
 
   document.querySelectorAll('#gearBtns .btn').forEach(b => b.classList.toggle('active', b.dataset.gear === m.gearPos));

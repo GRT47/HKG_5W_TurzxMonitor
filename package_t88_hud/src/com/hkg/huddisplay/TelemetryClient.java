@@ -161,6 +161,11 @@ public final class TelemetryClient {
         return discoveredCommaIp;
     }
 
+    public String getActiveCommaIp() {
+        String ip = activeCommaIp();
+        return isValidIp(ip) ? ip.trim() : "";
+    }
+
     private static boolean isValidIp(String ip) {
         if (ip == null) return false;
         String s = ip.trim();

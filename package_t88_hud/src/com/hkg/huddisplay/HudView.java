@@ -28,8 +28,11 @@ public final class HudView extends View implements Choreographer.FrameCallback {
     private ManualStateProvider manualProvider;
     private boolean manualMode = false;
     private HudVizBgView vizBgView;
+    private CarrotVisionView carrotVisionView;
     private Car3dView car3dView;
     private HudOverlayView overlayView;
+    private CarrotVisionClient carrotVisionClient;
+    private boolean prevVisionLive = false;
 
     private boolean demoMode = false;
     private boolean demoParked = false;
@@ -112,6 +115,14 @@ public final class HudView extends View implements Choreographer.FrameCallback {
 
     public void setVizBgView(HudVizBgView view) {
         this.vizBgView = view;
+    }
+
+    public void setCarrotVisionView(CarrotVisionView view) {
+        this.carrotVisionView = view;
+    }
+
+    public void setCarrotVisionClient(CarrotVisionClient client) {
+        this.carrotVisionClient = client;
     }
 
     public void setCar3dView(Car3dView view) {
@@ -252,7 +263,15 @@ public final class HudView extends View implements Choreographer.FrameCallback {
         }
         latestSnap = snap;
 
-        boolean use3d = car3dEnabled && (car3dView != null);
+        boolean visionLive = carrotVisionClient != null && carrotVisionClient.isLive();
+        boolean use3d = car3dEnabled && (car3dView != null) && !visionLive;
+        renderer.setCarrotVisionActive(visionLive);
+        if (carrotVisionClient != null && !visionLive) {
+            CarrotVisionClient.Status cvSt = carrotVisionClient.getStatus();
+            renderer.setCarrotVisionBanner(cvSt.enabled ? cvSt.badgeText() : "");
+        } else {
+            renderer.setCarrotVisionBanner("");
+        }
         boolean active = renderer.stepSimulation(
                 frameTimeNanos,
                 snap,
@@ -264,13 +283,16 @@ public final class HudView extends View implements Choreographer.FrameCallback {
                 demoMode,
                 car3dState
         );
+        if (carrotVisionClient != null) {
+            carrotVisionClient.setStandby(!active);
+        }
 
         boolean light = renderer.isLightThemeActive();
         boolean ice = renderer.isIceModeActive();
         boolean parked = car3dState.parked;
         boolean active3d = use3d && active;
 
-        boolean immediateMode = !prevInit || active != prevActive || light != prevLight || ice != prevIce;
+        boolean immediateMode = !prevInit || active != prevActive || light != prevLight || ice != prevIce || visionLive != prevVisionLive;
         boolean modeChanged = immediateMode || parked != prevParked || active3d != prevActive3d;
 
         // 1. Slow dashboard cards: 60fps during track transition; 30fps during EQ animation; 50ms when animated borderless style, else >= 400ms
@@ -288,8 +310,12 @@ public final class HudView extends View implements Choreographer.FrameCallback {
         }
 
         // 2. Visibility updates
+        if (carrotVisionView != null) {
+            int wantCv = (active && visionLive) ? View.VISIBLE : View.INVISIBLE;
+            if (carrotVisionView.getVisibility() != wantCv) carrotVisionView.setVisibility(wantCv);
+        }
         if (vizBgView != null) {
-            int wantViz = active ? View.VISIBLE : View.INVISIBLE;
+            int wantViz = (active && !visionLive) ? View.VISIBLE : View.INVISIBLE;
             if (vizBgView.getVisibility() != wantViz) vizBgView.setVisibility(wantViz);
         }
         if (overlayView != null) {
@@ -314,7 +340,7 @@ public final class HudView extends View implements Choreographer.FrameCallback {
             car3dView.pushState(car3dState);
         } else {
             if (car3dView != null) car3dView.pushState(car3dState);
-            if (vizBgView != null && active && (!active3d || !parked || modeChanged || parkTrans)) {
+            if (vizBgView != null && active && !visionLive && (!active3d || !parked || modeChanged || parkTrans)) {
                 vizBgView.updateFrame(snap, active3d);
             }
             if (overlayView != null && active) {
@@ -328,6 +354,7 @@ public final class HudView extends View implements Choreographer.FrameCallback {
         prevLight = light;
         prevIce = ice;
         prevActive3d = active3d;
+        prevVisionLive = visionLive;
     }
 
     @Override

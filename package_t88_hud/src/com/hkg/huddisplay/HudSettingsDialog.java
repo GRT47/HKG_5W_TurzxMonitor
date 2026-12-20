@@ -36,6 +36,7 @@ public final class HudSettingsDialog {
 
     public interface Host {
         HudState snapshotTelemetry();
+        String carrotVisionStatusText();
         boolean isLowRamDevice();
         boolean isCurrentDefaultHome();
         void openHomeSettings();
@@ -499,6 +500,29 @@ public final class HudSettingsDialog {
                     prefs.edit().putBoolean(MainActivity.KEY_VIRTUAL_INTERSECTION, checked).apply();
                     host.onSettingsChanged(false);
                 }), makeRowParams(dp(7)));
+
+        // Row 2.5: Carrot Vision (WebRTC) native road camera stream
+        LinearLayout cvCard = makeSectionCard("당근비전 실시간 카메라 (WebRTC)");
+        boolean cvOn = prefs.getBoolean(MainActivity.KEY_CARROT_VISION, false);
+        boolean cvTakeover = prefs.getBoolean(MainActivity.KEY_CARROT_VISION_TAKEOVER, false);
+        String cvStatus = host.carrotVisionStatusText();
+        cvCard.addView(makeToggleRow(
+                "주행 화면에 당근비전 영상 표시 (964×604 H.264)",
+                "콤마 CarrotVisionEnabled=1 필요 · 상태: " + cvStatus,
+                cvOn,
+                checked -> {
+                    prefs.edit().putBoolean(MainActivity.KEY_CARROT_VISION, checked).apply();
+                    host.onSettingsChanged(false);
+                }), makeRowParams(dp(6)));
+        cvCard.addView(makeToggleRow(
+                "다른 기기 시청 중 강제 전환 (Takeover)",
+                "웹당근 등 다른 클라이언트가 점유 중일 때(409) 이 HUD로 가져옵니다",
+                cvTakeover,
+                checked -> {
+                    prefs.edit().putBoolean(MainActivity.KEY_CARROT_VISION_TAKEOVER, checked).apply();
+                    host.onSettingsChanged(false);
+                }));
+        page.addView(cvCard, makeRowParams(dp(7)));
 
         // Row 3: 3D Car Model + Body Color Swatches
         LinearLayout carCard = makeSectionCard("3D 차량 모델 · 차체 색상");
