@@ -256,14 +256,43 @@ public final class HudState {
     // Comma modelV2 real-time road geometry (sampled onto ModelRoadGeometry.STATIONS_X, right-positive)
     public boolean modelValid = false;
     public long modelMs = 0L;
+    public long modelFrameId = -1L;
     public final float[] modelPathY = new float[ModelRoadGeometry.NUM_STATIONS];
+    public final float[] modelPathZ = new float[ModelRoadGeometry.NUM_STATIONS];
     public boolean modelPathValid = false;
     public final float[][] modelLaneY = new float[ModelRoadGeometry.NUM_LANES][ModelRoadGeometry.NUM_STATIONS];
+    public final float[][] modelLaneZ = new float[ModelRoadGeometry.NUM_LANES][ModelRoadGeometry.NUM_STATIONS];
     public final boolean[] modelLaneValid = new boolean[ModelRoadGeometry.NUM_LANES];
     public final float[] modelLaneProb = new float[ModelRoadGeometry.NUM_LANES];
     public final float[][] modelEdgeY = new float[ModelRoadGeometry.NUM_EDGES][ModelRoadGeometry.NUM_STATIONS];
+    public final float[][] modelEdgeZ = new float[ModelRoadGeometry.NUM_EDGES][ModelRoadGeometry.NUM_STATIONS];
     public final boolean[] modelEdgeValid = new boolean[ModelRoadGeometry.NUM_EDGES];
     public final float[] modelEdgeStd = new float[]{1.5f, 1.5f};
+
+    // Detailed radarState leads for Carrot Vision AR overlay
+    public boolean leadOneStatus = false;
+    public float leadOneDistM = 0f;
+    public float leadOneYRelM = 0f;
+    public float leadOneVRelMs = 0f;
+    public float leadOneModelProb = 0f;
+    public boolean leadOneRadar = false;
+    public int leadOneRadarTrackId = -1;
+
+    public boolean leadTwoStatus = false;
+    public float leadTwoDistM = 0f;
+    public float leadTwoYRelM = 0f;
+    public float leadTwoVRelMs = 0f;
+    public boolean leadTwoRadar = false;
+    public int leadTwoRadarTrackId = -1;
+
+    // Comma liveCalibration & roadCameraState for calibrated AR projection
+    public boolean calibValid = false;
+    public int calibStatus = 0; // 1 = calibrated
+    public float calibRoll = 0f;
+    public float calibPitch = 0f;
+    public float calibYaw = 0f;
+    public float calibHeight = 1.22f;
+    public int roadCamSensor = 0; // 0=unknown, 1=ar0231, 2=ox03c10, 3=os04c10
 
     public int sdiType = -1;
     public int sdiSpeedLimit = 0;
@@ -418,18 +447,45 @@ public final class HudState {
 
         c.modelValid = modelValid;
         c.modelMs = modelMs;
+        c.modelFrameId = modelFrameId;
         System.arraycopy(modelPathY, 0, c.modelPathY, 0, ModelRoadGeometry.NUM_STATIONS);
+        System.arraycopy(modelPathZ, 0, c.modelPathZ, 0, ModelRoadGeometry.NUM_STATIONS);
         c.modelPathValid = modelPathValid;
         for (int i = 0; i < ModelRoadGeometry.NUM_LANES; i++) {
             System.arraycopy(modelLaneY[i], 0, c.modelLaneY[i], 0, ModelRoadGeometry.NUM_STATIONS);
+            System.arraycopy(modelLaneZ[i], 0, c.modelLaneZ[i], 0, ModelRoadGeometry.NUM_STATIONS);
             c.modelLaneValid[i] = modelLaneValid[i];
             c.modelLaneProb[i] = modelLaneProb[i];
         }
         for (int i = 0; i < ModelRoadGeometry.NUM_EDGES; i++) {
             System.arraycopy(modelEdgeY[i], 0, c.modelEdgeY[i], 0, ModelRoadGeometry.NUM_STATIONS);
+            System.arraycopy(modelEdgeZ[i], 0, c.modelEdgeZ[i], 0, ModelRoadGeometry.NUM_STATIONS);
             c.modelEdgeValid[i] = modelEdgeValid[i];
             c.modelEdgeStd[i] = modelEdgeStd[i];
         }
+
+        c.leadOneStatus = leadOneStatus;
+        c.leadOneDistM = leadOneDistM;
+        c.leadOneYRelM = leadOneYRelM;
+        c.leadOneVRelMs = leadOneVRelMs;
+        c.leadOneModelProb = leadOneModelProb;
+        c.leadOneRadar = leadOneRadar;
+        c.leadOneRadarTrackId = leadOneRadarTrackId;
+
+        c.leadTwoStatus = leadTwoStatus;
+        c.leadTwoDistM = leadTwoDistM;
+        c.leadTwoYRelM = leadTwoYRelM;
+        c.leadTwoVRelMs = leadTwoVRelMs;
+        c.leadTwoRadar = leadTwoRadar;
+        c.leadTwoRadarTrackId = leadTwoRadarTrackId;
+
+        c.calibValid = calibValid;
+        c.calibStatus = calibStatus;
+        c.calibRoll = calibRoll;
+        c.calibPitch = calibPitch;
+        c.calibYaw = calibYaw;
+        c.calibHeight = calibHeight;
+        c.roadCamSensor = roadCamSensor;
 
         c.sdiType = sdiType;
         c.sdiSpeedLimit = sdiSpeedLimit;

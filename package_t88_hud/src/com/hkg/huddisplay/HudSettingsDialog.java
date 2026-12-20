@@ -505,6 +505,7 @@ public final class HudSettingsDialog {
         LinearLayout cvCard = makeSectionCard("당근비전 실시간 카메라 (WebRTC)");
         boolean cvOn = prefs.getBoolean(MainActivity.KEY_CARROT_VISION, false);
         boolean cvTakeover = prefs.getBoolean(MainActivity.KEY_CARROT_VISION_TAKEOVER, false);
+        boolean cvAr = prefs.getBoolean(MainActivity.KEY_CARROT_VISION_AR, true);
         String cvStatus = host.carrotVisionStatusText();
         cvCard.addView(makeToggleRow(
                 "주행 화면에 당근비전 영상 표시 (964×604 H.264)",
@@ -512,6 +513,14 @@ public final class HudSettingsDialog {
                 cvOn,
                 checked -> {
                     prefs.edit().putBoolean(MainActivity.KEY_CARROT_VISION, checked).apply();
+                    host.onSettingsChanged(false);
+                }), makeRowParams(dp(6)));
+        cvCard.addView(makeToggleRow(
+                "주행 라인 · 앞차 인식 마커 표시 (AR 오버레이)",
+                "주행 경로, 차선, 도로 경계선 및 앞차(레이더/비전) 거리 마커를 영상 위에 표시합니다",
+                cvAr,
+                checked -> {
+                    prefs.edit().putBoolean(MainActivity.KEY_CARROT_VISION_AR, checked).apply();
                     host.onSettingsChanged(false);
                 }), makeRowParams(dp(6)));
         cvCard.addView(makeToggleRow(

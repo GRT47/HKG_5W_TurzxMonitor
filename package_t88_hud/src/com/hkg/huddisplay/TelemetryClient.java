@@ -47,6 +47,61 @@ public final class TelemetryClient {
     private final Object stateLock = new Object();
     private final HudState state = new HudState();
     private final ModelRoadGeometry.ParsedModel parsedModelScratch = new ModelRoadGeometry.ParsedModel();
+    private static final int MODEL_RING_SIZE = 16;
+    private final ModelFrameEntry[] modelRing = new ModelFrameEntry[MODEL_RING_SIZE];
+    private int modelRingCursor = 0;
+
+    public static final class ModelFrameEntry {
+        public long frameId = -1L;
+        public boolean pathValid = false;
+        public final float[] pathY = new float[ModelRoadGeometry.NUM_STATIONS];
+        public final float[] pathZ = new float[ModelRoadGeometry.NUM_STATIONS];
+        public final float[][] laneY = new float[ModelRoadGeometry.NUM_LANES][ModelRoadGeometry.NUM_STATIONS];
+        public final float[][] laneZ = new float[ModelRoadGeometry.NUM_LANES][ModelRoadGeometry.NUM_STATIONS];
+        public final boolean[] laneValid = new boolean[ModelRoadGeometry.NUM_LANES];
+        public final float[] laneProb = new float[ModelRoadGeometry.NUM_LANES];
+        public final float[][] edgeY = new float[ModelRoadGeometry.NUM_EDGES][ModelRoadGeometry.NUM_STATIONS];
+        public final float[][] edgeZ = new float[ModelRoadGeometry.NUM_EDGES][ModelRoadGeometry.NUM_STATIONS];
+        public final boolean[] edgeValid = new boolean[ModelRoadGeometry.NUM_EDGES];
+        public final float[] edgeStd = new float[ModelRoadGeometry.NUM_EDGES];
+    }
+
+    /** Copies the modelV2 frame closest to syncFrameId (within <=4 frames) into dst; returns matched frameId or -1. */
+    public long copySyncedModel(long syncFrameId, ModelFrameEntry dst) {
+        if (dst == null || syncFrameId <= 0L) return -1L;
+        synchronized (stateLock) {
+            ModelFrameEntry best = null;
+            long bestDiff = 5L;
+            for (int i = 0; i < MODEL_RING_SIZE; i++) {
+                ModelFrameEntry e = modelRing[i];
+                if (e == null || e.frameId <= 0L) continue;
+                long d = Math.abs(e.frameId - syncFrameId);
+                if (d < bestDiff) {
+                    bestDiff = d;
+                    best = e;
+                    if (d == 0L) break;
+                }
+            }
+            if (best == null) return -1L;
+            dst.frameId = best.frameId;
+            dst.pathValid = best.pathValid;
+            System.arraycopy(best.pathY, 0, dst.pathY, 0, ModelRoadGeometry.NUM_STATIONS);
+            System.arraycopy(best.pathZ, 0, dst.pathZ, 0, ModelRoadGeometry.NUM_STATIONS);
+            for (int li = 0; li < ModelRoadGeometry.NUM_LANES; li++) {
+                dst.laneValid[li] = best.laneValid[li];
+                dst.laneProb[li] = best.laneProb[li];
+                System.arraycopy(best.laneY[li], 0, dst.laneY[li], 0, ModelRoadGeometry.NUM_STATIONS);
+                System.arraycopy(best.laneZ[li], 0, dst.laneZ[li], 0, ModelRoadGeometry.NUM_STATIONS);
+            }
+            for (int ei = 0; ei < ModelRoadGeometry.NUM_EDGES; ei++) {
+                dst.edgeValid[ei] = best.edgeValid[ei];
+                dst.edgeStd[ei] = best.edgeStd[ei];
+                System.arraycopy(best.edgeY[ei], 0, dst.edgeY[ei], 0, ModelRoadGeometry.NUM_STATIONS);
+                System.arraycopy(best.edgeZ[ei], 0, dst.edgeZ[ei], 0, ModelRoadGeometry.NUM_STATIONS);
+            }
+            return best.frameId;
+        }
+    }
 
     private volatile boolean running = false;
     private volatile boolean demoMode = false;
@@ -106,6 +161,12 @@ public final class TelemetryClient {
                 state.longXState = -1;
                 state.trafficStopDistM = 0f;
                 state.trafficLightMs = 0L;
+                state.leadOneStatus = false;
+                state.leadOneRadar = false;
+                state.leadOneRadarTrackId = -1;
+                state.leadTwoStatus = false;
+                state.leadTwoRadar = false;
+                state.leadTwoRadarTrackId = -1;
             }
             return state.copy();
         }
@@ -386,7 +447,7 @@ public final class TelemetryClient {
                 wsSock.setSoTimeout(5000);
                 OutputStream os = wsSock.getOutputStream();
                 InputStream is = wsSock.getInputStream();
-                String handshake = "GET /ws/compact_state?services=carState,controlsState,carrotMan,radarState,selfdriveState,longitudinalPlan,modelV2,carControl HTTP/1.1\r\n"
+                String handshake = "GET /ws/compact_state?services=carState,controlsState,carrotMan,radarState,selfdriveState,longitudinalPlan,modelV2,carControl,liveCalibration,roadCameraState HTTP/1.1\r\n"
                         + "Host: " + ip + ":" + CARROT_WS_PORT + "\r\n"
                         + "Upgrade: websocket\r\n"
                         + "Connection: Upgrade\r\n"
@@ -435,7 +496,11 @@ public final class TelemetryClient {
                     if (opcode == 2 && payload.length >= 12) {
                         long now = System.currentTimeMillis();
                         synchronized (stateLock) {
-                            if (decodeCvs1Payload(payload, state, now, parsedModelScratch)) {
+                            long prevModelFid = state.modelFrameId;
+                            if (decodeCvs1Payload(payload, state, now, parsedModelScratch, modelRing, modelRingCursor)) {
+                                if (state.modelFrameId > 0L && state.modelFrameId != prevModelFid) {
+                                    modelRingCursor = (modelRingCursor + 1) % MODEL_RING_SIZE;
+                                }
                                 state.commaConnected = true;
                                 state.commaDirectConnected = true;
                                 state.commaLastRxMs = now;
@@ -483,7 +548,9 @@ public final class TelemetryClient {
         }
     }
 
-    private static boolean decodeCvs1Payload(byte[] buf, HudState target, long nowMs, ModelRoadGeometry.ParsedModel scratch) {
+    private static boolean decodeCvs1Payload(byte[] buf, HudState target, long nowMs,
+                                             ModelRoadGeometry.ParsedModel scratch,
+                                             ModelFrameEntry[] ring, int ringIdx) {
         if (buf.length < 12) return false;
         if (buf[0] == 'C' && buf[1] == 'V' && buf[2] == 'B' && buf[3] == '1') {
             int count = (buf[4] & 0xFF) | ((buf[5] & 0xFF) << 8);
@@ -494,16 +561,17 @@ public final class TelemetryClient {
                         | ((buf[off + 2] & 0xFF) << 16) | ((buf[off + 3] & 0xFF) << 24);
                 off += 4;
                 if (fLen <= 0 || off + fLen > buf.length) break;
-                if (decodeSingleCvs1Frame(buf, off, fLen, target, nowMs, scratch)) ok = true;
+                if (decodeSingleCvs1Frame(buf, off, fLen, target, nowMs, scratch, ring, ringIdx)) ok = true;
                 off += fLen;
             }
             return ok;
         }
-        return decodeSingleCvs1Frame(buf, 0, buf.length, target, nowMs, scratch);
+        return decodeSingleCvs1Frame(buf, 0, buf.length, target, nowMs, scratch, ring, ringIdx);
     }
 
     private static boolean decodeSingleCvs1Frame(byte[] buf, int base, int len, HudState target, long nowMs,
-                                                 ModelRoadGeometry.ParsedModel scratch) {
+                                                 ModelRoadGeometry.ParsedModel scratch,
+                                                 ModelFrameEntry[] ring, int ringIdx) {
         if (len < 9 || base < 0 || base + len > buf.length) return false;
         if (buf[base] != 'C' || buf[base + 1] != 'V' || buf[base + 2] != 'S' || buf[base + 3] != '1') return false;
         int svc = buf[base + 4] & 0xFF;
@@ -657,15 +725,18 @@ public final class TelemetryClient {
                     target.curveC2 = scratch.curveC2;
                 }
                 target.laneConfPct = scratch.laneConfPct;
+                target.modelFrameId = scratch.frameId;
                 target.modelPathValid = scratch.pathValid;
                 if (scratch.pathValid) {
                     System.arraycopy(scratch.pathY, 0, target.modelPathY, 0, ModelRoadGeometry.NUM_STATIONS);
+                    System.arraycopy(scratch.pathZ, 0, target.modelPathZ, 0, ModelRoadGeometry.NUM_STATIONS);
                 }
                 for (int li = 0; li < ModelRoadGeometry.NUM_LANES; li++) {
                     target.modelLaneValid[li] = scratch.laneValid[li];
                     target.modelLaneProb[li] = scratch.laneProb[li];
                     if (scratch.laneValid[li]) {
                         System.arraycopy(scratch.laneY[li], 0, target.modelLaneY[li], 0, ModelRoadGeometry.NUM_STATIONS);
+                        System.arraycopy(scratch.laneZ[li], 0, target.modelLaneZ[li], 0, ModelRoadGeometry.NUM_STATIONS);
                     }
                 }
                 for (int ei = 0; ei < ModelRoadGeometry.NUM_EDGES; ei++) {
@@ -673,25 +744,135 @@ public final class TelemetryClient {
                     target.modelEdgeStd[ei] = scratch.edgeStd[ei];
                     if (scratch.edgeValid[ei]) {
                         System.arraycopy(scratch.edgeY[ei], 0, target.modelEdgeY[ei], 0, ModelRoadGeometry.NUM_STATIONS);
+                        System.arraycopy(scratch.edgeZ[ei], 0, target.modelEdgeZ[ei], 0, ModelRoadGeometry.NUM_STATIONS);
+                    }
+                }
+                if (ring != null && scratch.frameId > 0L) {
+                    int idx = Math.abs(ringIdx) % ring.length;
+                    ModelFrameEntry e = ring[idx];
+                    if (e == null) {
+                        e = new ModelFrameEntry();
+                        ring[idx] = e;
+                    }
+                    e.frameId = scratch.frameId;
+                    e.pathValid = scratch.pathValid;
+                    System.arraycopy(scratch.pathY, 0, e.pathY, 0, ModelRoadGeometry.NUM_STATIONS);
+                    System.arraycopy(scratch.pathZ, 0, e.pathZ, 0, ModelRoadGeometry.NUM_STATIONS);
+                    for (int li = 0; li < ModelRoadGeometry.NUM_LANES; li++) {
+                        e.laneValid[li] = scratch.laneValid[li];
+                        e.laneProb[li] = scratch.laneProb[li];
+                        System.arraycopy(scratch.laneY[li], 0, e.laneY[li], 0, ModelRoadGeometry.NUM_STATIONS);
+                        System.arraycopy(scratch.laneZ[li], 0, e.laneZ[li], 0, ModelRoadGeometry.NUM_STATIONS);
+                    }
+                    for (int ei = 0; ei < ModelRoadGeometry.NUM_EDGES; ei++) {
+                        e.edgeValid[ei] = scratch.edgeValid[ei];
+                        e.edgeStd[ei] = scratch.edgeStd[ei];
+                        System.arraycopy(scratch.edgeY[ei], 0, e.edgeY[ei], 0, ModelRoadGeometry.NUM_STATIONS);
+                        System.arraycopy(scratch.edgeZ[ei], 0, e.edgeZ[ei], 0, ModelRoadGeometry.NUM_STATIONS);
                     }
                 }
                 target.modelValid = true;
                 target.modelMs = nowMs;
                 return true;
             }
+            case 10: { // liveCalibration
+                // header(8) + calStatus(u8) + calCycle(i32) + calPerc(i8) + validBlocks(i32) + rpyCalib(f32_list) + height(f32_list)
+                if (len < 20) return false;
+                int calStatus = buf[base + 8] & 0xFF;
+                target.calibStatus = calStatus;
+                int end = base + len;
+                int rpyCnt = bb.getShort(base + 18) & 0xFFFF;
+                int p = base + 20;
+                if (p + rpyCnt * 4 > end) return false;
+                if (calStatus == 1 && rpyCnt >= 3) {
+                    float roll = bb.getFloat(p);
+                    float pitch = bb.getFloat(p + 4);
+                    float yaw = bb.getFloat(p + 8);
+                    if (!Float.isNaN(roll) && !Float.isNaN(pitch) && !Float.isNaN(yaw)
+                            && Math.abs(roll) < 1.0f && Math.abs(pitch) < 1.0f && Math.abs(yaw) < 1.0f) {
+                        target.calibRoll = roll;
+                        target.calibPitch = pitch;
+                        target.calibYaw = yaw;
+                        target.calibValid = true;
+                    }
+                }
+                p += rpyCnt * 4;
+                if (p + 2 <= end) {
+                    int hCnt = bb.getShort(p) & 0xFFFF;
+                    p += 2;
+                    if (hCnt >= 1 && p + 4 <= end) {
+                        float h = bb.getFloat(p);
+                        if (!Float.isNaN(h) && h > 0.5f && h < 3.5f) {
+                            target.calibHeight = h;
+                        }
+                    }
+                }
+                return true;
+            }
+            case 11: { // roadCameraState
+                // header(8) + frameId(u32) + sensor(u8) + timestampEof(u64)
+                if (len < 13) return false;
+                int sensor = buf[base + 12] & 0xFF;
+                if (sensor >= 0 && sensor <= 3) {
+                    target.roadCamSensor = sensor;
+                }
+                return true;
+            }
             case 13: { // radarState
                 if (len < 50) return false;
-                float dRel = bb.getFloat(base + 8), yRel = bb.getFloat(base + 12), aLead = bb.getFloat(base + 28);
+                int leadSize = radarLeadStructSize(buf, base, len);
+                float dRel = bb.getFloat(base + 8), yRel = bb.getFloat(base + 12), vRel = bb.getFloat(base + 16), aLead = bb.getFloat(base + 28);
                 boolean status = (buf[base + 49] & 0xFF) != 0;
                 if (status && !Float.isNaN(dRel) && dRel > 0.5f && dRel < 250f) {
                     target.leadDistM = dRel;
                     target.leadYRightM = (!Float.isNaN(yRel) && Math.abs(yRel) < 12f) ? -yRel : 0f;
                     target.leadAccelMps2 = (!Float.isNaN(aLead) && Math.abs(aLead) < 20f) ? aLead : 0f;
                     target.hasLead = true;
+                    target.leadOneStatus = true;
+                    target.leadOneDistM = dRel;
+                    target.leadOneYRelM = (!Float.isNaN(yRel) && Math.abs(yRel) < 15f) ? yRel : 0f;
+                    target.leadOneVRelMs = !Float.isNaN(vRel) ? vRel : 0f;
+                    if (leadSize >= 55 && base + 8 + leadSize <= base + len) {
+                        float prob = bb.getFloat(base + 8 + 46);
+                        target.leadOneModelProb = !Float.isNaN(prob) ? prob : 0f;
+                        target.leadOneRadar = buf[base + 8 + 50] != 0;
+                        target.leadOneRadarTrackId = bb.getInt(base + 8 + 51);
+                    } else {
+                        target.leadOneModelProb = 0f;
+                        target.leadOneRadar = false;
+                        target.leadOneRadarTrackId = -1;
+                    }
                 } else {
                     target.hasLead = false;
+                    target.leadOneStatus = false;
+                    target.leadOneRadar = false;
+                    target.leadOneRadarTrackId = -1;
                 }
-                int leadSize = radarLeadStructSize(buf, base, len);
+                int l2Base = base + 8 + leadSize;
+                if (leadSize >= 55 && l2Base + leadSize <= base + len) {
+                    float d2 = bb.getFloat(l2Base);
+                    float y2 = bb.getFloat(l2Base + 4);
+                    float v2 = bb.getFloat(l2Base + 8);
+                    boolean s2 = buf[l2Base + 41] != 0;
+                    boolean r2 = buf[l2Base + 50] != 0;
+                    int tid2 = bb.getInt(l2Base + 51);
+                    if (s2 && !Float.isNaN(d2) && d2 > 0.5f && d2 < 250f) {
+                        target.leadTwoStatus = true;
+                        target.leadTwoDistM = d2;
+                        target.leadTwoYRelM = (!Float.isNaN(y2) && Math.abs(y2) < 15f) ? y2 : 0f;
+                        target.leadTwoVRelMs = !Float.isNaN(v2) ? v2 : 0f;
+                        target.leadTwoRadar = r2;
+                        target.leadTwoRadarTrackId = tid2;
+                    } else {
+                        target.leadTwoStatus = false;
+                        target.leadTwoRadar = false;
+                        target.leadTwoRadarTrackId = -1;
+                    }
+                } else {
+                    target.leadTwoStatus = false;
+                    target.leadTwoRadar = false;
+                    target.leadTwoRadarTrackId = -1;
+                }
                 if (leadSize > 0) {
                     target.trafficLeads = parseRadarSideLeads(buf, bb, base, len, leadSize);
                     target.trafficMs = nowMs;

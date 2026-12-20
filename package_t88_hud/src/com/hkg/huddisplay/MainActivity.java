@@ -57,6 +57,7 @@ public final class MainActivity extends Activity {
     public static final String KEY_VIRTUAL_INTERSECTION = "virtual_intersection";
     public static final String KEY_CARROT_VISION = "carrot_vision_enabled";
     public static final String KEY_CARROT_VISION_TAKEOVER = "carrot_vision_takeover";
+    public static final String KEY_CARROT_VISION_AR = "carrot_vision_ar_enabled";
     public static final String KEY_AUTO_UPDATE = "auto_update";
     public static final String KEY_UPDATE_REPO = "update_repo";
     public static final String KEY_UPDATE_BRANCH = "update_branch";
@@ -225,7 +226,7 @@ public final class MainActivity extends Activity {
             public void onApplyAppConfig(final String mode, final Integer theme, final Integer hudStyle,
                                          final Integer eqStyle, final Integer pt, final Boolean car3d, final Integer carColor,
                                          final Boolean statusPill, final Integer trafficMode, final Boolean virtualIntersection,
-                                         final Boolean carrotVision, final Boolean carrotVisionTakeover) {
+                                         final Boolean carrotVision, final Boolean carrotVisionTakeover, final Boolean carrotVisionAr) {
                 uiHandler.post(new Runnable() {
                     @Override
                     public void run() {
@@ -276,6 +277,10 @@ public final class MainActivity extends Activity {
                         }
                         if (carrotVisionTakeover != null) {
                             ed.putBoolean(KEY_CARROT_VISION_TAKEOVER, carrotVisionTakeover.booleanValue());
+                            changed = true;
+                        }
+                        if (carrotVisionAr != null) {
+                            ed.putBoolean(KEY_CARROT_VISION_AR, carrotVisionAr.booleanValue());
                             changed = true;
                         }
                         if (changed) ed.apply();
@@ -345,6 +350,7 @@ public final class MainActivity extends Activity {
                     app.put("virtualIntersection", prefs.getBoolean(KEY_VIRTUAL_INTERSECTION, true));
                     app.put("carrotVision", prefs.getBoolean(KEY_CARROT_VISION, false));
                     app.put("carrotVisionTakeover", prefs.getBoolean(KEY_CARROT_VISION_TAKEOVER, false));
+                    app.put("carrotVisionAr", prefs.getBoolean(KEY_CARROT_VISION_AR, true));
                     if (carrotVisionClient != null) {
                         CarrotVisionClient.Status cvSt = carrotVisionClient.getStatus();
                         app.put("carrotVisionLive", cvSt.live);
@@ -501,6 +507,10 @@ public final class MainActivity extends Activity {
             ed.putBoolean(KEY_CARROT_VISION_TAKEOVER, intent.getBooleanExtra("carrot_vision_takeover", false));
             changed = true;
         }
+        if (intent.hasExtra("carrot_vision_ar")) {
+            ed.putBoolean(KEY_CARROT_VISION_AR, intent.getBooleanExtra("carrot_vision_ar", true));
+            changed = true;
+        }
         if (changed) ed.apply();
     }
 
@@ -519,6 +529,10 @@ public final class MainActivity extends Activity {
         boolean virtualIntersection = prefs.getBoolean(KEY_VIRTUAL_INTERSECTION, true);
         boolean carrotVision = prefs.getBoolean(KEY_CARROT_VISION, false);
         boolean carrotVisionTakeover = prefs.getBoolean(KEY_CARROT_VISION_TAKEOVER, false);
+        boolean carrotVisionAr = prefs.getBoolean(KEY_CARROT_VISION_AR, true);
+        if (overlayView != null) {
+            overlayView.setCarrotVisionArEnabled(carrotVisionAr);
+        }
         String hubIp = prefs.getString(KEY_HUB_IP, "");
         String commaIp = prefs.getString(KEY_COMMA_IP, "");
         boolean commaDirect = prefs.getBoolean(KEY_COMMA_DIRECT, true);

@@ -224,6 +224,18 @@ public final class CarrotVisionClient {
         return enabled && activityResumed && !demoMode && !standby && videoLive && videoView.hasLiveFrame();
     }
 
+    public int getVideoWidth() {
+        return videoW;
+    }
+
+    public int getVideoHeight() {
+        return videoH;
+    }
+
+    public long getLastSyncFrameId() {
+        return lastSyncFrameId;
+    }
+
     public void configure(boolean enabled, boolean takeover, boolean demoMode, boolean standby, String commaIp) {
         final String cleanIp = commaIp != null ? commaIp.trim() : "";
         this.enabled = enabled;

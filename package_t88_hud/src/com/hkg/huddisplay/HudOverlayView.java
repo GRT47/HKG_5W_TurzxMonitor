@@ -21,14 +21,20 @@ public final class HudOverlayView extends View {
     private final GestureDetector gestureDetector;
     private final ScaleGestureDetector scaleDetector;
     private final float[] markersUv = new float[18];
+    private final CarrotVisionArOverlay carrotVisionAr = new CarrotVisionArOverlay();
 
     private Car3dView car3dView;
+    private TelemetryClient telemetryClient;
+    private CarrotVisionClient carrotVisionClient;
     private Runnable onOpenSettings;
     private HudState latestSnap;
     private boolean demoMode = false;
     private boolean showStatusPill = true;
     private boolean car3dActive = false;
     private boolean parkedNow = false;
+    private boolean carrotVisionLive = false;
+    private boolean carrotVisionArEnabled = true;
+    private boolean prevCarrotVisionAr = false;
 
     private long fpsWindowStartMs = SystemClock.uptimeMillis();
     private int fpsFrames = 0;
@@ -76,17 +82,35 @@ public final class HudOverlayView extends View {
         this.car3dView = view;
     }
 
+    public void setTelemetryClient(TelemetryClient client) {
+        this.telemetryClient = client;
+    }
+
+    public void setCarrotVisionClient(CarrotVisionClient client) {
+        this.carrotVisionClient = client;
+    }
+
+    public void setCarrotVisionArEnabled(boolean enabled) {
+        this.carrotVisionArEnabled = enabled;
+    }
+
     public void setOnOpenSettings(Runnable listener) {
         this.onOpenSettings = listener;
     }
 
     public void updateFrame(HudState snap, boolean demoMode, boolean showStatusPill,
                             boolean car3dActive, boolean parked) {
+        updateFrame(snap, demoMode, showStatusPill, car3dActive, parked, false);
+    }
+
+    public void updateFrame(HudState snap, boolean demoMode, boolean showStatusPill,
+                            boolean car3dActive, boolean parked, boolean visionLive) {
         this.latestSnap = snap;
         this.demoMode = demoMode;
         this.showStatusPill = showStatusPill;
         this.car3dActive = car3dActive;
         this.parkedNow = parked;
+        this.carrotVisionLive = visionLive;
         invalidate();
     }
 
@@ -145,6 +169,18 @@ public final class HudOverlayView extends View {
             Log.i(TAG, String.format(java.util.Locale.US, "FPS=%.1f demo=%s car3d=%s parked=%s size=%dx%d",
                     measuredFps, demoMode, car3dActive, parkedNow, getWidth(), getHeight()));
         }
+
+        boolean drawAr = carrotVisionLive && carrotVisionArEnabled && carrotVisionClient != null;
+        if (drawAr) {
+            float sc = Math.max(0.25f, getHeight() / HudRenderer.VIZ_H);
+            float cornerPx = (renderer.getHudStyle() == HudState.STYLE_CLASSIC) ? (28f * sc) : 0f;
+            carrotVisionAr.draw(canvas, getWidth(), getHeight(), latestSnap, telemetryClient,
+                    carrotVisionClient.getVideoWidth(), carrotVisionClient.getVideoHeight(),
+                    carrotVisionClient.getLastSyncFrameId(), cornerPx);
+        } else if (prevCarrotVisionAr) {
+            carrotVisionAr.reset();
+        }
+        prevCarrotVisionAr = drawAr;
 
         float[] markers = null;
         if (car3dActive && car3dView != null) {

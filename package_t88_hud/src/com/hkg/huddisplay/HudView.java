@@ -123,6 +123,9 @@ public final class HudView extends View implements Choreographer.FrameCallback {
 
     public void setCarrotVisionClient(CarrotVisionClient client) {
         this.carrotVisionClient = client;
+        if (overlayView != null) {
+            overlayView.setCarrotVisionClient(client);
+        }
     }
 
     public void setCar3dView(Car3dView view) {
@@ -138,6 +141,9 @@ public final class HudView extends View implements Choreographer.FrameCallback {
 
     public void setTelemetryClient(TelemetryClient client) {
         this.telemetryClient = client;
+        if (overlayView != null) {
+            overlayView.setTelemetryClient(client);
+        }
     }
 
     public void setManualStateProvider(ManualStateProvider provider) {
@@ -344,7 +350,7 @@ public final class HudView extends View implements Choreographer.FrameCallback {
                 vizBgView.updateFrame(snap, active3d);
             }
             if (overlayView != null && active) {
-                overlayView.updateFrame(snap, demoMode, showStatusPill, active3d, parked);
+                overlayView.updateFrame(snap, demoMode, showStatusPill, active3d, parked, visionLive);
             }
         }
 

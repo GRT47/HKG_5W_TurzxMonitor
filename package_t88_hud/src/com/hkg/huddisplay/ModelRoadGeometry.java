@@ -19,35 +19,46 @@ public final class ModelRoadGeometry {
     private static final int MAX_RAW_PTS = 64;
 
     public static final class ParsedModel {
+        public long frameId = -1L;
         public final float[] pathY = new float[NUM_STATIONS];
+        public final float[] pathZ = new float[NUM_STATIONS];
         public boolean pathValid = false;
         public float curveC2 = 0f;
         public float laneConfPct = 0f;
 
         public final float[][] laneY = new float[NUM_LANES][NUM_STATIONS];
+        public final float[][] laneZ = new float[NUM_LANES][NUM_STATIONS];
         public final boolean[] laneValid = new boolean[NUM_LANES];
         public final float[] laneProb = new float[NUM_LANES];
 
         public final float[][] edgeY = new float[NUM_EDGES][NUM_STATIONS];
+        public final float[][] edgeZ = new float[NUM_EDGES][NUM_STATIONS];
         public final boolean[] edgeValid = new boolean[NUM_EDGES];
         public final float[] edgeStd = new float[]{1.5f, 1.5f};
 
         private final float[] tmpX = new float[MAX_RAW_PTS];
         private final float[] tmpY = new float[MAX_RAW_PTS];
+        private final float[] tmpZ = new float[MAX_RAW_PTS];
         private final float[] tmpLaneW = new float[NUM_LANES];
         private final float[] tmpEdgeW = new float[NUM_EDGES];
 
         public void clear() {
+            frameId = -1L;
             pathValid = false;
             curveC2 = 0f;
             laneConfPct = 0f;
+            for (int i = 0; i < NUM_STATIONS; i++) {
+                pathZ[i] = 0f;
+            }
             for (int i = 0; i < NUM_LANES; i++) {
                 laneValid[i] = false;
                 laneProb[i] = 0f;
+                for (int j = 0; j < NUM_STATIONS; j++) laneZ[i][j] = 0f;
             }
             for (int i = 0; i < NUM_EDGES; i++) {
                 edgeValid[i] = false;
                 edgeStd[i] = 1.5f;
+                for (int j = 0; j < NUM_STATIONS; j++) edgeZ[i][j] = 0f;
             }
         }
     }
@@ -61,14 +72,15 @@ public final class ModelRoadGeometry {
         if (p + 2 > end) return false;
 
         out.clear();
+        out.frameId = bb.getInt(base + 8) & 0xFFFFFFFFL;
 
         // 1. position (XYZ_SCHEMA: x u16_cm_list, y i16_mm_list, z i16_mm_list)
-        int posN = parseXyAndSkipZ(buf, bb, p, end, out.tmpX, out.tmpY);
+        int posN = parseXyz(bb, p, end, out.tmpX, out.tmpY, out.tmpZ);
         if (posN < 0) return false;
         p = skipXyz(bb, p, end);
         if (p < 0) return false;
 
-        out.pathValid = resampleOntoStations(out.tmpX, out.tmpY, posN, 8f, 12f, out.pathY);
+        out.pathValid = resampleOntoStationsXyz(out.tmpX, out.tmpY, out.tmpZ, posN, 8f, 12f, out.pathY, out.pathZ);
 
         // 2. velocity.x (i16_cm_list)
         if (p + 2 > end) return finalizeRoadCurvature(out);
@@ -81,9 +93,9 @@ public final class ModelRoadGeometry {
         int lineCnt = buf[p++] & 0xFF;
         for (int li = 0; li < lineCnt && p <= end; li++) {
             if (li < NUM_LANES) {
-                int ln = parseXyAndSkipZ(buf, bb, p, end, out.tmpX, out.tmpY);
+                int ln = parseXyz(bb, p, end, out.tmpX, out.tmpY, out.tmpZ);
                 if (ln >= 0) {
-                    out.laneValid[li] = resampleOntoStations(out.tmpX, out.tmpY, ln, 8f, 24f, out.laneY[li]);
+                    out.laneValid[li] = resampleOntoStationsXyz(out.tmpX, out.tmpY, out.tmpZ, ln, 8f, 24f, out.laneY[li], out.laneZ[li]);
                 }
             }
             p = skipXyz(bb, p, end);
@@ -110,9 +122,9 @@ public final class ModelRoadGeometry {
         int edgeCnt = buf[p++] & 0xFF;
         for (int ei = 0; ei < edgeCnt && p <= end; ei++) {
             if (ei < NUM_EDGES) {
-                int en = parseXyAndSkipZ(buf, bb, p, end, out.tmpX, out.tmpY);
+                int en = parseXyz(bb, p, end, out.tmpX, out.tmpY, out.tmpZ);
                 if (en >= 0) {
-                    out.edgeValid[ei] = resampleOntoStations(out.tmpX, out.tmpY, en, 8f, 28f, out.edgeY[ei]);
+                    out.edgeValid[ei] = resampleOntoStationsXyz(out.tmpX, out.tmpY, out.tmpZ, en, 8f, 28f, out.edgeY[ei], out.edgeZ[ei]);
                 }
             }
             p = skipXyz(bb, p, end);
@@ -134,11 +146,10 @@ public final class ModelRoadGeometry {
         return finalizeRoadCurvature(out);
     }
 
-    private static int parseXyAndSkipZ(byte[] buf, ByteBuffer bb, int p, int end, float[] xOut, float[] yOut) {
+    private static int parseXyz(ByteBuffer bb, int p, int end, float[] xOut, float[] yOut, float[] zOut) {
         if (p + 2 > end) return -1;
         int nx = bb.getShort(p) & 0xFFFF;
         p += 2;
-        if (nx > MAX_RAW_PTS && p + nx * 2 > end) return -1;
         if (p + nx * 2 + 2 > end) return -1;
         int xStart = p;
         p += nx * 2;
@@ -146,10 +157,22 @@ public final class ModelRoadGeometry {
         p += 2;
         if (p + ny * 2 > end) return -1;
         int yStart = p;
+        p += ny * 2;
+        int nz = 0;
+        int zStart = -1;
+        if (p + 2 <= end) {
+            int candZ = bb.getShort(p) & 0xFFFF;
+            p += 2;
+            if (p + candZ * 2 <= end) {
+                nz = candZ;
+                zStart = p;
+            }
+        }
         int n = Math.min(Math.min(nx, ny), MAX_RAW_PTS);
         for (int i = 0; i < n; i++) {
             xOut[i] = (bb.getShort(xStart + i * 2) & 0xFFFF) * 0.01f;
             yOut[i] = bb.getShort(yStart + i * 2) * 0.001f;
+            zOut[i] = (zStart >= 0 && i < nz) ? (bb.getShort(zStart + i * 2) * 0.001f) : 0f;
         }
         return n;
     }
@@ -165,6 +188,11 @@ public final class ModelRoadGeometry {
     }
 
     public static boolean resampleOntoStations(float[] rawX, float[] rawY, int n, float minSpanX, float maxAbsY, float[] outY) {
+        return resampleOntoStationsXyz(rawX, rawY, null, n, minSpanX, maxAbsY, outY, null);
+    }
+
+    public static boolean resampleOntoStationsXyz(float[] rawX, float[] rawY, float[] rawZ, int n,
+                                                  float minSpanX, float maxAbsY, float[] outY, float[] outZ) {
         if (n < 4 || rawX == null || rawY == null || outY == null) return false;
         float maxX = rawX[n - 1];
         if (Float.isNaN(maxX) || maxX < minSpanX) return false;
@@ -173,23 +201,32 @@ public final class ModelRoadGeometry {
         for (int si = 0; si < NUM_STATIONS; si++) {
             float sx = STATIONS_X[si];
             float yVal;
+            float zVal = 0f;
             if (sx <= rawX[0]) {
                 yVal = rawY[0];
+                if (rawZ != null) zVal = rawZ[0];
             } else if (sx >= maxX) {
                 int j = n - 1;
                 while (j > 0 && (rawX[n - 1] - rawX[j]) < 1.5f) j--;
                 float dx = rawX[n - 1] - rawX[j];
                 float slope = (dx > 0.25f) ? clamp((rawY[n - 1] - rawY[j]) / dx, -0.35f, 0.35f) : 0f;
                 yVal = rawY[n - 1] + slope * (sx - rawX[n - 1]);
+                if (rawZ != null) {
+                    float zSlope = (dx > 0.25f) ? clamp((rawZ[n - 1] - rawZ[j]) / dx, -0.25f, 0.25f) : 0f;
+                    zVal = rawZ[n - 1] + zSlope * (sx - rawX[n - 1]);
+                }
             } else {
                 while (cursor + 1 < n - 1 && rawX[cursor + 1] < sx) cursor++;
                 float x0 = rawX[cursor], x1 = rawX[cursor + 1];
                 float dx = x1 - x0;
                 float t = (dx > 1e-4f) ? clamp((sx - x0) / dx, 0f, 1f) : 0f;
                 yVal = rawY[cursor] + (rawY[cursor + 1] - rawY[cursor]) * t;
+                if (rawZ != null) zVal = rawZ[cursor] + (rawZ[cursor + 1] - rawZ[cursor]) * t;
             }
             if (Float.isNaN(yVal)) yVal = 0f;
+            if (Float.isNaN(zVal)) zVal = 0f;
             outY[si] = clamp(yVal, -maxAbsY, maxAbsY);
+            if (outZ != null) outZ[si] = clamp(zVal, -8f, 8f);
         }
         return true;
     }

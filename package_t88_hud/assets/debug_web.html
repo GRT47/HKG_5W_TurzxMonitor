@@ -191,6 +191,7 @@
         <button class="btn sm" id="pillBtn" onclick="toggleBool('statusPill')">FPS 배지</button>
         <button class="btn sm" id="virtInterBtn" onclick="toggleBool('virtualIntersection')">가상 교차로</button>
         <button class="btn sm" id="carrotVisionBtn" onclick="toggleBool('carrotVision')">당근비전</button>
+        <button class="btn sm" id="carrotVisionArBtn" onclick="toggleBool('carrotVisionAr')">비전 라인·앞차</button>
       </div>
       <div>
         <div class="sub" style="margin-bottom:6px">3D 차체 색상</div>
@@ -709,6 +710,10 @@ function render() {
   if (cvBtn) {
     cvBtn.classList.toggle('active', !!a.carrotVision);
     cvBtn.title = a.carrotVisionStatus || '';
+  }
+  const cvArBtn = document.getElementById('carrotVisionArBtn');
+  if (cvArBtn) {
+    cvArBtn.classList.toggle('active', a.carrotVisionAr !== false);
   }
   document.querySelectorAll('#colorSwatches .swatch').forEach(el => el.classList.toggle('active', +el.dataset.col === a.carColor));
 
