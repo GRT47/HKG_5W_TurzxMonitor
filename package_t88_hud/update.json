@@ -1,8 +1,8 @@
 {
   "package": "com.hkg.huddisplay",
-  "versionCode": 108,
-  "versionName": "1.0.8",
-  "apkUrl": "https://github.com/GRT47/HKG_5W_TurzxMonitor/releases/download/hud-v1.0.8/HkgHudDisplay.apk",
-  "sha256": "ac4e6efd2f68ef60a14eb78165317df556e6303b70071ab7c37e6b183462f0dd",
-  "notes": "당근비전(Carrot Vision) 네이티브 WebRTC 실시간 전방 카메라 스트림(964×604 H.264) 지원 추가, CVF1 프레임 동기화, Takeover 옵션 및 웹 콘솔 토글 추가"
+  "versionCode": 109,
+  "versionName": "1.0.9",
+  "apkUrl": "https://github.com/GRT47/HKG_5W_TurzxMonitor/releases/download/hud-v1.0.9/HkgHudDisplay.apk",
+  "sha256": "cb20c3b9b954a6d4fd9228cd2e7027f25f890f5d2889b2a98da920787ccf01d4",
+  "notes": "당근비전 실시간 카메라 뷰 위에 보정 기반 AR 주행 라인·차선·도로 경계선 및 앞차(레이더/비전) 인식 마커 기본 표시 추가, CVF1 프레임 동기화 및 ON/OFF 토글 지원"
 }
