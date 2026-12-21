@@ -66,11 +66,8 @@ rm -f /data/nemesis/pids/hkg.turzxmonitor+turzx-daemon /data/nemesis/pids/hkg.tu
 rm -f "$INSTALL_DIR/bin/"*.tmp "$INSTALL_DIR/svc/"*.tmp "$INSTALL_DIR/config/"*.tmp 2>/dev/null
 rm -f /data/local/tmp/hkg_turzxmonitor_svc.pid /data/local/tmp/hkg_turzxmonitor_java.pid /data/local/tmp/hkg_turzxmonitor_boot.id /data/local/tmp/hkg_turzxmonitor_usbsync_req /data/local/tmp/hkg_turzx_state.json /data/local/tmp/hkg_turzx_state.json.tmp 2>/dev/null
 
-# Ensure .bak always mirrors a valid non-empty turzxmonitor.jar on startup / OTA reload
-if [ -s "$INSTALL_DIR/bin/turzxmonitor.jar" ]; then
-    cp -f "$INSTALL_DIR/bin/turzxmonitor.jar" "$INSTALL_DIR/bin/turzxmonitor.jar.bak" 2>/dev/null
-    chmod 644 "$INSTALL_DIR/bin/turzxmonitor.jar.bak" 2>/dev/null
-fi
+# The running client owns this journal. Never mirror an untested JAR over a backup.
+OTA_DIR="$INSTALL_DIR/.ota"
 
 # Clear stale persistent PID files across cold boots using kernel boot_id
 if [ -r "/proc/sys/kernel/random/boot_id" ]; then
@@ -258,6 +255,50 @@ kill_monitor_java() {
     pkill -f "com\.hkg\.turzxmonitor(\.TurzxMonitorMain|$)" >/dev/null 2>&1
 }
 
+# Run recovery from the saved generation even when the new JAR cannot start.
+# Do not attempt a mixed boot on I/O failure. Restoration is idempotent.
+recover_ota() {
+    log_info "Unconfirmed OTA generation; restoring saved package"
+    kill_monitor_java
+    saved="$OTA_DIR/previous/bin/turzxmonitor.jar"
+    if [ ! -s "$saved" ] || ! CLASSPATH="$saved" /system/bin/app_process /system/bin \
+         com.hkg.turzxmonitor.OtaBundle restore "$INSTALL_DIR"; then
+        log_info "OTA restore failed; journal retained"
+        exit 1
+    fi
+    reload_ota
+}
+
+reload_ota() {
+    rm -f "$OTA_RELOAD_FILE" "$LEGACY_OTA_RELOAD_FILE" 2>/dev/null
+    kill_monitor_java
+    rm -f /data/dalvik-cache/*turzxmonitor.jar* /data/local/tmp/dalvik-cache/*turzxmonitor.jar* 2>/dev/null
+    rm -f "$SVC_PID_FILE" "$JAVA_PID_FILE" 2>/dev/null
+    exec /system/bin/sh "$INSTALL_DIR/svc/turzx-daemon.sh"
+    exit 1
+}
+
+check_saved_ota() {
+    if [ -f "$OTA_DIR/confirmed" ] && [ -f "$OTA_DIR/target" ]; then
+        CLASSPATH="$OTA_DIR/previous/bin/turzxmonitor.jar" /system/bin/app_process /system/bin \
+            com.hkg.turzxmonitor.OtaBundle check "$INSTALL_DIR"
+        case "$?" in
+            10) reload_ota ;;
+            0) ;;
+            *) log_info "Could not validate saved OTA package"; exit 1 ;;
+        esac
+    fi
+}
+
+prepare_ota_boot() {
+    if [ -f "$OTA_DIR/installing" ] || [ -f "$OTA_DIR/trial" ]; then
+        recover_ota
+    elif [ -f "$OTA_DIR/pending" ]; then
+        mv "$OTA_DIR/pending" "$OTA_DIR/trial" || exit 1
+        sync
+    fi
+}
+
 start_monitor_java() {
     chmod 666 /dev/bus/usb/*/* 2>/dev/null
     if [ -n "$MONITOR_PID" ] && is_java_pid_alive "$MONITOR_PID"; then
@@ -275,6 +316,7 @@ start_monitor_java() {
     JAR_FILE="$INSTALL_DIR/bin/turzxmonitor.jar"
     JAR_BAK="$INSTALL_DIR/bin/turzxmonitor.jar.bak"
     if [ ! -s "$JAR_FILE" ]; then
+        check_saved_ota
         if [ -s "$JAR_BAK" ]; then
             log_info "Detected missing/empty turzxmonitor.jar; restoring from turzxmonitor.jar.bak"
             cp -f "$JAR_BAK" "$JAR_FILE" 2>/dev/null
@@ -282,9 +324,6 @@ start_monitor_java() {
             rm -f /data/dalvik-cache/*turzxmonitor.jar* /data/local/tmp/dalvik-cache/*turzxmonitor.jar* 2>/dev/null
             sync
         fi
-    else
-        cp -f "$JAR_FILE" "$JAR_BAK" 2>/dev/null
-        chmod 644 "$JAR_BAK" 2>/dev/null
     fi
     LOG_FILE="/dev/hkg_tmp/hkg_turzxmonitor.log"
     if [ -f "$LOG_FILE" ] && [ -x "/system/bin/busybox" ]; then
@@ -384,6 +423,7 @@ handle_java_exit() {
             *) RESTART_DELAY=300 ;;
         esac
         if [ "$CRASH_STREAK" -eq 2 ]; then
+            check_saved_ota
             # Only once per crash streak: a stale/corrupt odex is a plausible cause of an immediate re-crash,
             # but wiping on every restart forces a full dexopt each time.
             log_info "Clearing turzxmonitor Dalvik cache (crash streak=$CRASH_STREAK)"
@@ -426,6 +466,7 @@ done
 sleep 1 &
 wait $!
 
+prepare_ota_boot
 nudge_usb_host_for_turzx
 start_monitor_java
 JAVA_START_UP="$(uptime_s)"
@@ -439,19 +480,17 @@ USB_SETTLE_UNTIL=$((LAST_UP + USB_SETTLE_SECS))
 while true; do
     echo "$$" > "$SVC_PID_FILE" 2>/dev/null
     chmod 666 /dev/bus/usb/*/* 2>/dev/null
-    if [ -f "$OTA_RELOAD_FILE" ] || [ -f "$LEGACY_OTA_RELOAD_FILE" ]; then
-        rm -f "$OTA_RELOAD_FILE" "$LEGACY_OTA_RELOAD_FILE" 2>/dev/null
-        log_info "OTA reload requested; restarting daemon script and Java process"
-        if [ -s "$INSTALL_DIR/bin/turzxmonitor.jar" ]; then
-            cp -f "$INSTALL_DIR/bin/turzxmonitor.jar" "$INSTALL_DIR/bin/turzxmonitor.jar.bak" 2>/dev/null
-            chmod 644 "$INSTALL_DIR/bin/turzxmonitor.jar.bak" 2>/dev/null
-        fi
-        rm -f /data/dalvik-cache/*turzxmonitor.jar* /data/local/tmp/dalvik-cache/*turzxmonitor.jar* 2>/dev/null
-        kill_monitor_java
-        rm -f "$SVC_PID_FILE" "$JAVA_PID_FILE" 2>/dev/null
-        exec /system/bin/sh "$INSTALL_DIR/svc/turzx-daemon.sh"
+    if [ -f "$OTA_DIR/pending" ] || [ -f "$OTA_RELOAD_FILE" ] || [ -f "$LEGACY_OTA_RELOAD_FILE" ]; then
+        log_info "OTA reload requested; restarting daemon and Java"
+        reload_ota
+    fi
+    if [ -f "$OTA_DIR/trial" ] && [ $(( $(uptime_s) - JAVA_START_UP )) -ge 90 ]; then
+        recover_ota
     fi
     if [ -z "$MONITOR_PID" ] || ! is_java_pid_alive "$MONITOR_PID"; then
+        if [ -f "$OTA_DIR/trial" ] || [ -f "$OTA_DIR/installing" ]; then
+            recover_ota
+        fi
         handle_java_exit
     fi
     LOG_ROTATE_TICK=$((LOG_ROTATE_TICK + 1))

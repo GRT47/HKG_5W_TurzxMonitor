@@ -24,8 +24,8 @@ chmod 644 "$INSTALL_DIR/bin/turzxmonitor.jar" "$INSTALL_DIR/NEMESIS.data" "$INST
 mkdir -p "$INSTALL_DIR/logs" /data/dalvik-cache /data/local/tmp/dalvik-cache /dev/hkg_tmp 2>/dev/null
 chmod 777 /dev/hkg_tmp 2>/dev/null
 
-# Sync .bak with the newly installed JAR and clear stale Dalvik DEX caches
-if [ -s "$INSTALL_DIR/bin/turzxmonitor.jar" ]; then
+# Seed legacy fallback on a fresh USB installation only. Preserve an existing backup.
+if [ ! -s "$INSTALL_DIR/bin/turzxmonitor.jar.bak" ] && [ -s "$INSTALL_DIR/bin/turzxmonitor.jar" ]; then
     cp -f "$INSTALL_DIR/bin/turzxmonitor.jar" "$INSTALL_DIR/bin/turzxmonitor.jar.bak" 2>/dev/null
     chmod 644 "$INSTALL_DIR/bin/turzxmonitor.jar.bak" 2>/dev/null
 fi
@@ -141,7 +141,7 @@ if [ -f "/system/framework/hmgapi-hook.jar" ] && [ -d "/data/hmgapi" ] && [ -d "
     if [ "$need_reinstall" = "1" ]; then
         case "$(pm path com.hkg.turzxmonitor.app 2>/dev/null)" in
             package:*)
-                pm uninstall com.hkg.turzxmonitor.app >>"$HMG_LOG" 2>&1
+                echo "Keeping installed shortcut after package conflict" >>"$HMG_LOG"
                 ;;
         esac
         apps_out2="$(run_engine_apps)"

@@ -31,7 +31,7 @@ PKG_STAGE_DIR = BUILD_DIR / "pkg_stage"
 USB_ROOT_DIR = BUILD_DIR / "usb_root"
 
 OUTER_ZIP_PATH = REPO_ROOT / "HKG_5W_TurzxMonitor_USB.zip"
-MONITOR_VERSION = "1.5.25"
+MONITOR_VERSION = "1.5.26"
 
 PUBLIC_SANS_FONTS = {
     "PublicSans-Bold.ttf": "https://fonts.gstatic.com/s/publicsans/v21/ijwGs572Xtc6ZYQws9YVwllKVG8qX1oyOymu8Z65ww.ttf",
@@ -119,15 +119,11 @@ def find_android_jar() -> str:
     raise RuntimeError("Android SDK android.jar not found")
 
 
-def find_keytool() -> str:
-    kt = shutil.which("keytool")
-    if kt:
-        return kt
-    javac = find_javac()
-    cand = Path(javac).with_name("keytool.exe" if os.name == "nt" else "keytool")
-    if cand.is_file():
-        return str(cand)
-    raise RuntimeError("keytool not found alongside javac")
+def signing_store() -> Path:
+    path = Path(os.environ.get("HKG_SHORTCUT_KEYSTORE", "").strip() or Path.home() / ".hkg_turzxmonitor_shortcut.p12")
+    if not path.is_file() or not os.environ.get("HKG_SHORTCUT_PASSWORD"):
+        raise RuntimeError("Existing production shortcut keystore and HKG_SHORTCUT_PASSWORD required")
+    return path
 
 
 def png_chunk(tag: bytes, payload: bytes) -> bytes:
@@ -307,7 +303,7 @@ def build_shortcut_apk(javac: str, d8: str) -> Path:
     android_jar = find_android_jar()
     aapt = find_aapt()
     apksigner = find_apksigner()
-    keytool = find_keytool()
+    keystore = signing_store()
 
     SHORTCUT_CLASSES_DIR.mkdir(parents=True, exist_ok=True)
     SHORTCUT_DEX_DIR.mkdir(parents=True, exist_ok=True)
@@ -381,39 +377,6 @@ def build_shortcut_apk(javac: str, d8: str) -> Path:
         zinfo.compress_type = zipfile.ZIP_DEFLATED
         zf.writestr(zinfo, dex_bytes)
 
-    keystore_env = os.environ.get("HKG_SHORTCUT_KEYSTORE", "").strip()
-    keystore = Path(keystore_env) if keystore_env else (Path.home() / ".hkg_turzxmonitor_shortcut.p12")
-    keystore.parent.mkdir(parents=True, exist_ok=True)
-    if not keystore.exists():
-        subprocess.run(
-            [
-                keytool,
-                "-genkeypair",
-                "-storetype",
-                "PKCS12",
-                "-keystore",
-                str(keystore),
-                "-storepass",
-                "android",
-                "-keypass",
-                "android",
-                "-alias",
-                "hkgturzx",
-                "-keyalg",
-                "RSA",
-                "-keysize",
-                "2048",
-                "-validity",
-                "10000",
-                "-dname",
-                "CN=HKGTurzxMonitor,O=HKG,C=KR",
-            ],
-            check=True,
-        )
-        print(f"Generated persistent shortcut keystore: {keystore}")
-    else:
-        print(f"Reusing persistent shortcut keystore: {keystore}")
-
     signed_apk = BUILD_DIR / "HkgTurzxShortcut.apk"
     subprocess.run(
         [
@@ -422,9 +385,9 @@ def build_shortcut_apk(javac: str, d8: str) -> Path:
             "--ks",
             str(keystore),
             "--ks-pass",
-            "pass:android",
+            "env:HKG_SHORTCUT_PASSWORD",
             "--key-pass",
-            "pass:android",
+            "env:HKG_SHORTCUT_PASSWORD",
             "--v1-signing-enabled",
             "true",
             "--v2-signing-enabled",
@@ -439,10 +402,13 @@ def build_shortcut_apk(javac: str, d8: str) -> Path:
         ],
         check=True,
     )
-    subprocess.run(
-        [apksigner, "verify", "--min-sdk-version", "19", str(signed_apk)],
-        check=True,
-    )
+    info = subprocess.check_output(
+        [apksigner, "verify", "--print-certs", "--min-sdk-version", "19", str(signed_apk)]
+    ).decode("utf-8", errors="replace")
+    if re.findall(r"certificate SHA-256 digest: ([0-9a-fA-F]+)", info) != [
+        "9948946e3debec5730a4ad61616252bf67b1d81003c705c4348437fa55615eb3"
+    ]:
+        raise RuntimeError("Shortcut APK signer differs from the 1.5.25 production certificate")
     return signed_apk
 
 
@@ -829,12 +795,86 @@ LEGACY_OTA_B64_LIMIT = 4 * 1024 * 1024
 OTA_B64_MARGIN = 128 * 1024
 
 
+def _unfilter_rgb8(data: bytes, width: int, height: int) -> bytearray:
+    """Undo PNG row predictors and emit the same RGB samples with filter 0."""
+    stride = 1 + width * 3
+    if len(data) != stride * height:
+        raise ValueError("Unexpected RGB PNG scanline length")
+    result = bytearray()
+    # Three leading zero bytes supply the missing left pixel on each row.
+    prev = bytearray(3 + width * 3)
+    for start in range(0, len(data), stride):
+        kind = data[start]
+        row = bytearray(3) + data[start + 1 : start + stride]
+        if kind == 1:  # Sub
+            for i in range(3, len(row)):
+                row[i] = (row[i] + row[i - 3]) & 255
+        elif kind == 2:  # Up
+            for i in range(3, len(row)):
+                row[i] = (row[i] + prev[i]) & 255
+        elif kind == 3:  # Average
+            for i in range(3, len(row)):
+                row[i] = (row[i] + (row[i - 3] + prev[i]) // 2) & 255
+        elif kind == 4:  # Paeth, resolving ties in left, above, upper-left order
+            for i in range(3, len(row)):
+                a, b, c = row[i - 3], prev[i], prev[i - 3]
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                predictor = a if pa <= pb and pa <= pc else b if pb <= pc else c
+                row[i] = (row[i] + predictor) & 255
+        elif kind != 0:
+            raise ValueError(f"Invalid PNG row filter {kind}")
+        result.append(0)
+        result.extend(row[3:])
+        prev = row
+    return result
+
+
+def _repack_hud_png(data: bytes) -> bytes:
+    """Recompress plain, non-interlaced RGB8 layers. Leave other PNGs and metadata intact."""
+    if (
+        not data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+        or data[24:29] != b"\x08\x02\x00\x00\x00"
+        or not data.endswith(png_chunk(b"IEND", b""))
+    ):
+        return data
+    if data[8:33] != png_chunk(b"IHDR", data[16:29]):
+        raise ValueError("Invalid PNG header checksum")
+    width, height = struct.unpack_from(">II", data, 16)
+    pos = 33  # PNG signature + IHDR
+    stream = bytearray()
+    while pos < len(data) - 12:
+        size, tag = struct.unpack_from(">I4s", data, pos)
+        if tag != b"IDAT":
+            return data  # Do not strip ancillary chunks or re-encode animated PNGs.
+        end = pos + size + 12
+        if end > len(data) - 12 or data[pos:end] != png_chunk(tag, data[pos + 8 : end - 4]):
+            raise ValueError("Invalid PNG IDAT length or checksum")
+        stream.extend(data[pos + 8 : end - 4])
+        pos = end
+    rows = _unfilter_rgb8(zlib.decompress(stream), width, height)
+    return data[:33] + png_chunk(b"IDAT", zlib.compress(rows, 9)) + data[-12:]
+
+
 def optimize_png_assets(assets_dir: Path) -> None:
-    """Lossless PNG recompression (oxipng; pixels unchanged). Install with: pip install pyoxipng"""
+    """Losslessly compress staged PNGs with oxipng or the standard library."""
     try:
         import oxipng  # type: ignore
     except ImportError:
-        print("WARNING: pyoxipng not installed -> PNG assets not optimized (pip install pyoxipng)")
+        # The six large Tesla layers have long runs of flat colour that compress best unfiltered.
+        saved = count = 0
+        for png in sorted(assets_dir.glob("tesla_*.png")):
+            if not png.name.startswith(("tesla_base", "tesla_active")):
+                continue
+            original = png.read_bytes()
+            packed = _repack_hud_png(original)
+            # Compare DEFLATE sizes inside the JAR, which determines the OTA size.
+            reduction = len(zlib.compress(original)) - len(zlib.compress(packed))
+            if reduction > 0:
+                png.write_bytes(packed)
+                saved += reduction
+                count += 1
+        print(f"PNG assets optimized (lossless, stdlib): {count} layers, {saved} JAR bytes saved")
         return
     before = after = 0
     for png in sorted(assets_dir.glob("*.png")):
@@ -885,6 +925,16 @@ def reuse_assets_from_ota(assets_dir: Path) -> None:
 
 
 def build() -> None:
+    keystore = signing_store()
+    app = BASE_DIR / "src_java/com/hkg/turzxmonitor"
+    manifest = (BASE_DIR / "shortcut_app/AndroidManifest.xml").read_text(encoding="utf-8")
+    major, minor, patch = map(int, MONITOR_VERSION.split("."))
+    if (f'android:versionName="{MONITOR_VERSION}"' not in manifest
+            or f'android:versionCode="{major * 10000 + minor * 100 + patch}"' not in manifest
+            or f'MONITOR_VERSION = "{MONITOR_VERSION}"' not in (app / "TurzxMonitorMain.java").read_text("utf-8")
+            or json.loads((BASE_DIR / "hmgapi_mod/mod.json").read_bytes())["version"] != MONITOR_VERSION
+            or f"package-version={MONITOR_VERSION}" not in (BASE_DIR / "NEMESIS.data").read_text("utf-8").splitlines()):
+        raise RuntimeError("Inconsistent vehicle package versions")
     if BUILD_DIR.exists():
         shutil.rmtree(BUILD_DIR)
     CLASSES_DIR.mkdir(parents=True, exist_ok=True)
@@ -937,6 +987,9 @@ def build() -> None:
     # 1e-2. Build HMG-API launcher shortcut APK + tile PNGs and embed into jar assets (for OTA sync)
     shortcut_apk = build_shortcut_apk(javac, d8)
     stage_hmgapi_assets(ASSETS_DIR, shortcut_apk)
+    # Old clients could skip a failed script after replacing the JAR and manifest.
+    for script in ("svc/turzx-daemon.sh", "bin/launch.sh"):
+        shutil.copy2(BASE_DIR / script, ASSETS_DIR / Path(script).name)
 
     # 1f. Lossless PNG recompression (keeps the OTA jar under the legacy 4MB download cap)
     optimize_png_assets(ASSETS_DIR)
@@ -947,11 +1000,11 @@ def build() -> None:
             shutil.copy2(asset_file, classes_assets_dir / asset_file.name)
 
     # 2. Compile TurzxMonitorMain.java + compile-time stubs (Java 8 target -> Android API 19 DEX)
-    java_src = BASE_DIR / "src_java" / "com" / "hkg" / "turzxmonitor" / "TurzxMonitorMain.java"
+    java_srcs = [str(f) for f in sorted(app.glob("*.java"))]
     stub_srcs = [str(p) for p in sorted((BASE_DIR / "src_stubs").rglob("*.java"))]
 
     subprocess.run(
-        [javac, "--release", "8", "-encoding", "UTF-8", "-d", str(CLASSES_DIR), *stub_srcs, str(java_src)],
+        [javac, "--release", "8", "-encoding", "UTF-8", "-d", str(CLASSES_DIR), *stub_srcs, *java_srcs],
         check=True,
     )
 
@@ -1018,7 +1071,22 @@ def build() -> None:
             f"(limit incl. margin: {LEGACY_OTA_B64_LIMIT - OTA_B64_MARGIN})."
         )
     print(f"OTA b64 size: {len(b64_lines)} bytes (legacy client limit {LEGACY_OTA_B64_LIMIT}, margin {OTA_B64_MARGIN})")
-    version_json_bytes = (json.dumps(version_meta, indent=2) + "\n").encode("utf-8")
+    version_meta.update({
+        "channel": "main/ota",
+        "size_jar": str(len(jar_bytes)), "size_daemon": str(len(daemon_bytes)),
+        "size_launch": str(len(launch_bytes)), "size_b64": str(len(b64_lines)),
+    })
+    unsigned = BUILD_DIR / "version.unsigned.json"
+    signed = BUILD_DIR / "version.json"
+    unsigned.write_bytes((json.dumps(version_meta, indent=2) + "\n").encode("utf-8"))
+    # Host-only signer. Keep it outside the DEX and verify using the production reader.
+    signer = BUILD_DIR / "signer"
+    signer.mkdir()
+    subprocess.run([javac, "--release", "8", "-encoding", "UTF-8", "-cp", str(CLASSES_DIR),
+                    "-d", str(signer), str(BASE_DIR / "tools/SignOta.java")], check=True)
+    subprocess.run([java, "-cp", os.pathsep.join([str(signer), str(CLASSES_DIR)]),
+                    "com.hkg.turzxmonitor.SignOta", str(keystore), str(unsigned), str(signed)], check=True)
+    version_json_bytes = signed.read_bytes()
     (ota_dir / "version.json").write_bytes(version_json_bytes)
     (ota_dir / "turzx-daemon.sh").write_bytes(daemon_bytes)
     (ota_dir / "launch.sh").write_bytes(launch_bytes)

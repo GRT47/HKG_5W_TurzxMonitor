@@ -63,7 +63,9 @@
 
 - **앨범 아트 수집**: `BTAudio`/`CarPlay`/`Android Auto`/`USBMusic` `artwork_raw_image`·`artwork_uri` + `AvrcpControllerService` `/mnt/bt_cover_art/0` BIP 커버아트 + `IRemoteControlDisplay` 280×280 비트맵 + iTunes Search API `TLSv1.2` 커버아트 폴백 및 LRU 캐시.
 - **GitHub OTA 자동 업데이트 (`OtaUpdateManager`)**:
-  - `https://github.com/GRT47/HKG_5W_TurzxMonitor` 저장소의 `ota/version.json` 및 `ota/turzxmonitor.b64`를 주기적으로 확인(부팅 45초 후 및 3시간 간격)하여 SHA-256 무결성 검증 후 무중단 자동 업데이트 및 재시작.
+  - 차량은 부팅 약 45초 후와 이후 3시간마다 [main/ota/version.json](https://raw.githubusercontent.com/GRT47/HKG_5W_TurzxMonitor/main/ota/version.json)을 확인합니다. 1.5.26부터 TLS 인증서와 호스트명, 고정된 배포 인증서의 매니페스트 서명, 버전과 각 파일 크기·SHA-256을 확인합니다. 수동 재설치에도 같은 검증을 적용합니다.
+  - JAR·데몬·실행 스크립트·매니페스트를 함께 준비하고 이전 묶음을 `.ota/previous`에 보관합니다. 재시작 후 20초 이상 실행되고 최근 차량 데이터 수집 주기가 확인되어야 적용이 확정됩니다. 90초 안에 확인되지 않거나 시험 기동 중 종료되면 이전 묶음으로 복구합니다. 기동에 실패한 동일 배포본은 자동 재시도하지 않습니다.
+  - 이전 버전에서 처음 넘어올 때는 기존 업데이트 코드가 동작합니다. 서명 검증과 전체 복구 기능은 새 클라이언트부터 적용됩니다. 구버전에서 스크립트만 누락되면 새 JAR가 같은 버전의 서명된 매니페스트를 확인한 후 내장 사본으로 복구를 시도합니다.
   - 진단 대시보드의 `[☁️ 업데이트]` 버튼, 웹 서버 `http://<헤드유닛_IP>:8766/update`, 또는 `launch.sh update` 명령으로 즉시 수동 업데이트 가능.
 - **진단 로그 수집 및 USB 저장 (`DebugManager`)**:
   - 대시보드의 `[💾 로그저장]` 버튼, 웹 `http://<헤드유닛_IP>:8766/debug.txt?save=1`, 또는 **USB 메모리를 새로 꽂았을 때 1회** `/storage/usb0/HKG_TurzxMonitor_Log/` 폴더에 상세 진단 리포트(`HKG_TurzxMonitor_Debug.txt`), 데몬 로그(`hkg_turzxmonitor.log`), USB 커널 로그(`dmesg_usb.txt`), 연결된 USB 장치 목록(`usb_devices.txt`)을 저장합니다.
@@ -113,14 +115,21 @@
   - `build_package.py`: JDK 8 컴파일 + 호스트 자체 검증 테스트 + Android API 19 Dalvik DEX(`035`) 변환 + `ota/` 생성 및 패키징
 - **웹 시안**: `turzx_redesign_tesla.html`(신규 디자인), `turzx_92_mockup.html`(기존 디자인 및 라이브 뷰어)
 
+### 차량용 OTA 빌드와 배포 경로
+
+- 차량용 채널은 `main/ota`입니다. `android-hud`의 별도 Android HUD APK와 `hud-v*` 태그는 이 채널에 사용하지 않습니다.
+- 기존 배포용 PKCS12를 사용합니다. 기본 위치는 `~/.hkg_turzxmonitor_shortcut.p12`이며 `HKG_SHORTCUT_KEYSTORE`로 지정할 수 있습니다. 기존 비밀번호는 빌드 프로세스의 `HKG_SHORTCUT_PASSWORD`로 제공합니다. 키가 없거나 1.5.25의 서명 인증서와 다르면 빌드를 중단합니다. 인증서가 다른 구형 바로가기는 자동 삭제하지 않습니다.
+- 본체, 빌더, NEMESIS의 `package-version`, 바로가기 APK, HMG-API 모드의 버전을 함께 올립니다. 새 복사본에서 빌드한 뒤 `ota/` 네 파일을 한 커밋에 포함합니다. 이 커밋이 원격 main에 반영되는 즉시 차량에서 조회할 수 있습니다. USB ZIP은 같은 빌드에서 생성한 파일을 해당 버전 태그의 릴리스에 별도로 첨부합니다.
+- 호스트 검증은 `test/`의 Java 파일들을 `build/classes`에 맞춰 별도 디렉터리에 컴파일합니다. `OtaBundleTest`에 후보와 이전 버전의 `ota/` 디렉터리를 순서대로 전달합니다. 키 없이 정상·손상·중단·버전 역행·복구를 검증할 수 있습니다.
+
 ### 다시 빌드하기
 ```powershell
 python package_turzx_monitor/build_package.py
 ```
 - d8은 **build-tools 35 이상(R8 8.5+)** 을 사용하세요. build-tools 34의 d8(R8 8.2.2)은 이 소스의 `TurzxOverlayController$3$1`에서 내부 NPE로 실패합니다.
 - Android NDK **r25c**(API 19를 지원하는 마지막 계열)와 CMake가 있으면 `libturzxjpeg.so`를 다시 빌드하고, 없으면 커밋된 prebuilt를 사용합니다. `ANDROID_NDK_HOME`으로 경로를 지정하거나 `TURZX_SKIP_NATIVE_BUILD=1`로 prebuilt 사용을 강제할 수 있습니다.
-- `TURZX_REUSE_OTA_ASSETS=1`: Chromium 없이 현재 `ota/turzxmonitor.b64`의 기존 디자인 PNG 레이어·폰트를 재사용합니다.
-- **OTA jar 크기 제한**: v1.5.13 이하 클라이언트는 `ota/turzxmonitor.b64`를 4MB에서 잘라 받기 때문에(→ "무결성 검증 실패") 빌드는 b64가 4MB−128KB를 넘으면 실패합니다. PNG 에셋은 `pip install pyoxipng`가 있으면 무손실 재압축(색 형식 유지)되니 설치해 두세요. v1.5.14부터 클라이언트 한도는 12MB이며, 잘린 다운로드는 `Content-Length` 검증으로 "다운로드 실패"로 처리됩니다.
+- `TURZX_REUSE_OTA_ASSETS=1`은 현재 `ota/turzxmonitor.b64`의 기존 디자인 PNG 레이어와 폰트를 재사용합니다. 1.5.26 후보는 Chromium의 전환 효과 캡처 시점에 따른 색상 차이를 피하기 위해 검증된 1.5.25 리소스를 이 방식으로 재사용했습니다.
+- **OTA jar 크기 제한**: v1.5.13 이하 클라이언트는 `ota/turzxmonitor.b64`를 4MB에서 잘라 받기 때문에(→ "무결성 검증 실패") 빌드는 b64가 4MB−128KB를 넘으면 실패합니다. PNG 에셋은 pyoxipng가 없는 환경에서도 Python 표준 라이브러리로 무손실 재압축합니다. v1.5.14부터 클라이언트 한도는 12MB이며, 잘린 다운로드는 `Content-Length` 검증으로 "다운로드 실패"로 처리됩니다.
 - 신규 디자인 시안(`turzx_redesign_tesla.html`)을 고쳤다면 먼저 `python package_turzx_monitor/tools/make_tesla_assets.py`로 `design_tesla/`를 다시 만드세요(Edge/Chrome 필요).
 
 ---
