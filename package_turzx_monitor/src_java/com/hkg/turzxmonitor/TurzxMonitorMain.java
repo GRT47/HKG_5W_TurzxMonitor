@@ -6,6 +6,7 @@ import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -29,6 +30,7 @@ import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -488,6 +490,267 @@ public class TurzxMonitorMain {
             }
         }
         return null;
+    }
+
+    /**
+     * Owned by the telemetry poller. A replacement can have the same length and second-resolution
+     * mtime on Gen5W, so compare the actual bytes before skipping UTF-8 decoding and field extraction.
+     * Keep only the last complete document per feed, never a copy of the merged vehicle state.
+     */
+    static abstract class SharedJsonFile<T> {
+        private static final int MAX_RETAINED = 64 * 1024;
+        private final File primary, legacy;
+        private final long maxAgeMs;
+        private byte[] scratch = new byte[8192];
+        private byte[] previous = new byte[8192];
+        private int previousLength;
+        private File source;
+        private T values;
+
+        SharedJsonFile(String primaryPath, String legacyPath, long maxAgeMs) {
+            primary = new File(primaryPath);
+            legacy = new File(legacyPath);
+            this.maxAgeMs = maxAgeMs;
+        }
+
+        abstract T parse(String json);
+
+        boolean usable(T value, long nowMs) {
+            return true;
+        }
+
+        final T read(long nowMs) {
+            T result = readFresh(primary, nowMs);
+            if (result == null) result = readFresh(legacy, nowMs);
+            // A missing feed must be reapplied when it returns. Keep rejected bytes so an
+            // unchanged broken or expired document is not decoded again on every poll.
+            if (result == null && values != null && usable(values, nowMs)) {
+                source = null;
+                values = null;
+            }
+            return result;
+        }
+
+        private T readFresh(File file, long nowMs) {
+            byte[] data = scratch;
+            int size = 0;
+            try {
+                long modified = file.lastModified();
+                if (modified == 0L || nowMs - modified >= maxAgeMs) return null;
+                FileInputStream in = new FileInputStream(file);
+                try {
+                    while (true) {
+                        if (size == data.length) data = Arrays.copyOf(data, size * 2);
+                        int n = in.read(data, size, data.length - size);
+                        if (n <= 0) break;
+                        size += n;
+                    }
+                } finally {
+                    in.close();
+                }
+            } catch (IOException | SecurityException ignored) {
+                return null;
+            }
+            if (data.length <= MAX_RETAINED) scratch = data;
+            if (file == source && size == previousLength) {
+                int i = 0;
+                while (i < size && data[i] == previous[i]) i++;
+                if (i == size) return values != null && usable(values, nowMs) ? values : null;
+            }
+            String json = new String(data, 0, size, UTF8).trim();
+            T parsed = json.startsWith("{") && json.endsWith("}") ? parse(json) : null;
+            if (data.length > MAX_RETAINED) {
+                source = null;
+                values = null;
+            } else {
+                scratch = previous;
+                previous = data;
+                previousLength = size;
+                source = file;
+                values = parsed;
+            }
+            return parsed != null && usable(parsed, nowMs) ? parsed : null;
+        }
+    }
+
+    static final class SysMonitorFile extends SharedJsonFile<SysMonitorValues> {
+        SysMonitorFile(String primary, String legacy) {
+            super(primary, legacy, 5000L);
+        }
+
+        @Override SysMonitorValues parse(String json) {
+            return json.contains("\"ok\":true") ? new SysMonitorValues(json) : null;
+        }
+    }
+
+    // CarrotNavi normally publishes every 1–2.2 seconds. Only its status file carries
+    // discovery hints. The 200 ms UDP navigation payload stays independent of them.
+    static final class BridgeStatus {
+        static final long FRESH_MS = 5000L;
+        final long timestampMs, emptyScanMs;
+        final boolean udpReady;
+        final String ip, localIp;
+        final CarrotValues packet;
+
+        BridgeStatus(String json, CarrotValues packet) {
+            this.packet = packet;
+            timestampMs = timeField(json, "timestampMs");
+            localIp = extractJsonString(json, "wlanIp");
+            String tx = token(json, "commaTxEnabled");
+            String listener = token(json, "udp7705Ready");
+            udpReady = (tx == null || "true".equals(tx)) && (listener == null || "true".equals(listener));
+            ip = udpReady ? bridgeIp(json) : null;
+            long scanMs = timeField(json, "arpScanMs");
+            emptyScanMs = listener != null && udpReady && ip == null && validIpv4(localIp)
+                    && !"0.0.0.0".equals(localIp) && !localIp.startsWith("127.") && scanMs <= timestampMs
+                    && "0".equals(token(json, "arpPeerCount"))
+                    ? scanMs : 0L;
+        }
+
+        // Only complete scalar fields from the status writer may suppress local discovery.
+        private static String token(String json, String key) {
+            int start = jsonValueStart(json, key);
+            if (start < 0) return null;
+            int end = start;
+            while (end < json.length() && json.charAt(end) != ',' && json.charAt(end) != '}') end++;
+            return json.substring(start, end).trim();
+        }
+
+        private static long timeField(String json, String key) {
+            String value = token(json, key);
+            if (value == null) return 0L;
+            try {
+                long ms = Long.parseLong(value);
+                return ms > 0L ? ms : -1L;
+            } catch (NumberFormatException ignored) {
+                return -1L;
+            }
+        }
+
+        boolean recent(long nowMs) {
+            return timestampMs > 0L && nowMs >= timestampMs && nowMs - timestampMs < FRESH_MS;
+        }
+
+        boolean hasFreshEmptyScan(long nowMs) {
+            return recent(nowMs) && emptyScanMs > 0L && nowMs - emptyScanMs < FRESH_MS;
+        }
+    }
+
+    static final class CarrotBridgeFile {
+        private final SharedJsonFile<BridgeStatus> file;
+        private volatile BridgeStatus current;
+        private String packetJson;
+        private CarrotValues decoded;
+        // Merge state below is guarded by liveSnapshot in both the poller and the 7706 listener.
+        private CarrotValues lastApplied;
+        private CarrotValues lastFilePacket;
+        private long lastLocalMs;
+        private String suppliedIp;
+
+        CarrotBridgeFile(String primary, String legacy) {
+            file = new SharedJsonFile<BridgeStatus>(primary, legacy, 12000L) {
+                @Override BridgeStatus parse(String json) {
+                    int start = jsonValueStart(json, "lastPacket");
+                    String body = json;
+                    if (start >= 0) {
+                        // The producer puts lastPacket last. Reject partial writes and null packets.
+                        if (json.charAt(start) != '{') return null;
+                        body = json.substring(start, json.length() - 1).trim();
+                        if (!body.endsWith("}")) return null;
+                    }
+                    CarrotValues packet = decodePacket(body);
+                    if (!packet.hasNavigation()) return null;
+                    return new BridgeStatus(json, packet);
+                }
+
+                @Override boolean usable(BridgeStatus status, long nowMs) {
+                    // Older producers without a timestamp still use the original file-age check.
+                    return status.timestampMs == 0L || status.recent(nowMs);
+                }
+            };
+        }
+
+        // A local 7706 broadcast and the status file can arrive in either order. Compare the
+        // full payload, since carrotIndex restarts with the producer and epochTime is in seconds.
+        synchronized CarrotValues decodePacket(String body) {
+            if (body.equals(packetJson)) {
+                long age = System.currentTimeMillis() - decoded.receivedMs;
+                if (age >= 0 && age < BridgeStatus.FRESH_MS) return decoded;
+            }
+            CarrotValues packet = new CarrotValues(body, false);
+            if (body.length() <= 65536 && packet.hasNavigation()) {
+                packetJson = body;
+                decoded = packet;
+            }
+            return packet;
+        }
+
+        boolean isLocalSender(String sender, long nowMs) {
+            BridgeStatus status = current;
+            return !isValidRemoteCarrotIp(sender)
+                    || (status != null && status.recent(nowMs) && sender.equals(status.localIp));
+        }
+
+        void mergeLocalPacket(CarrotValues packet, TelemetrySnapshot target) {
+            lastLocalMs = packet.receivedMs;
+            if (packet != lastApplied) {
+                packet.apply(target, false);
+                lastApplied = packet;
+            }
+        }
+
+        CarrotValues read(long nowMs) {
+            BridgeStatus status = file.read(nowMs);
+            current = status;
+            return status == null ? null : status.packet;
+        }
+
+        boolean yieldPrimary(long nowMs) {
+            BridgeStatus status = current;
+            return status != null && status.recent(nowMs) && status.udpReady;
+        }
+
+        boolean hasEmptyScan(long nowMs) {
+            BridgeStatus status = current;
+            return status != null && status.hasFreshEmptyScan(nowMs);
+        }
+
+        String sharedIp(long nowMs) {
+            BridgeStatus status = current;
+            return status != null && status.recent(nowMs) ? status.ip : null;
+        }
+
+        void releaseExpiredIp(TelemetrySnapshot target) {
+            if (suppliedIp != null && !target.carrotConnected) {
+                if (suppliedIp.equals(target.carrotIp)) target.carrotIp = "";
+                suppliedIp = null;
+            }
+        }
+
+        void merge(CarrotValues bridge, TelemetrySnapshot target) {
+            BridgeStatus status = current;
+            String ip = status == null ? null : status.ip;
+            if (ip == null) {
+                releaseExpiredIp(target);
+            } else if (!target.carrotConnected) {
+                suppliedIp = target.carrotIp = ip;
+            }
+            // A local datagram may arrive between the poller's read and merge.
+            boolean olderFile = status != null && lastLocalMs > status.timestampMs
+                    && lastLocalMs - status.timestampMs < BridgeStatus.FRESH_MS;
+            if (bridge == null) {
+                lastApplied = null;
+                lastLocalMs = 0L;
+            } else if (!olderFile && bridge != lastFilePacket && bridge != lastApplied) {
+                bridge.apply(target, false);
+                lastApplied = bridge;
+            } else if (!target.carrotConnected && lastApplied != null) {
+                // Only speed needs restoring after the head unit speed poll. A newer local
+                // packet must not be rolled back by the unchanged on-disk SDI/TBT values.
+                lastApplied.applySpeed(target);
+            }
+            lastFilePacket = bridge;
+        }
     }
 
     public static void main(String[] args) {
@@ -993,6 +1256,7 @@ public class TurzxMonitorMain {
         private static volatile double avgEncodeWaitMs = 0.0;
         private static volatile double lastAckMs = 0.0;
         private static volatile TelemetrySnapshot latestPolledSnap = null;
+        private static volatile boolean telemetryReady = false;
         private static volatile boolean screenOffActive = false;
 
         // Per-stage timing (EMA, ms) for /status.json + debug report
@@ -1144,17 +1408,22 @@ public class TurzxMonitorMain {
             t.start();
         }
 
+        static boolean hasPreviewDemand(long nowMs, long lastPreviewMs) {
+            return lastPreviewMs != 0L && nowMs - lastPreviewMs < LANDSCAPE_DEMAND_WINDOW_MS;
+        }
+
         private static void runTelemetryPollLoop() {
             while (true) {
                 try {
                     long t0 = System.currentTimeMillis();
-                    TelemetrySnapshot snap = TelemetryCollector.pollSnapshot(TurzxOverlayController.getSysContext());
+                    boolean publishFrame = connected || hasPreviewDemand(t0, lastLandscapeDemandMs);
+                    TelemetrySnapshot snap = TelemetryCollector.pollSnapshot(
+                            TurzxOverlayController.getSysContext(), publishFrame);
                     long dt = System.currentTimeMillis() - t0;
                     avgPollMs = emaMs(avgPollMs, dt);
                     FpsBench.addPoll(dt);
-                    if (snap != null) {
-                        latestPolledSnap = snap;
-                    }
+                    latestPolledSnap = snap;
+                    telemetryReady = true;
                     long period = TelemetryCollector.isVehicleScreenOff()
                             ? Math.max(TELEMETRY_POLL_PERIOD_SCREEN_OFF_MS, LiveTuning.pollMs) : LiveTuning.pollMs;
                     Thread.sleep(Math.max(20L, period - dt));
@@ -1215,8 +1484,7 @@ public class TurzxMonitorMain {
                 try {
                     MonitorConfig cfg = TurzxOverlayController.getConfig();
                     long frameStartMs = System.currentTimeMillis();
-                    TelemetrySnapshot snap = latestPolledSnap;
-                    if (snap == null) {
+                    if (!telemetryReady) {
                         Thread.sleep(50L); // first telemetry poll still running
                         continue;
                     }
@@ -1246,14 +1514,16 @@ public class TurzxMonitorMain {
                     // Only render/encode what has a consumer: the panel when connected, the landscape JPEG
                     // only while someone polls /frame.jpg (the web viewer itself uses /status.json).
                     boolean needPanel = cfg.usbPushEnabled && connected;
-                    boolean needLandscape = (System.currentTimeMillis() - lastLandscapeDemandMs) < LANDSCAPE_DEMAND_WINDOW_MS;
+                    boolean needLandscape = hasPreviewDemand(System.currentTimeMillis(), lastLandscapeDemandMs);
                     if (needPanel || needLandscape) {
                         // Back-pressure: wait until the encoder took the previous frame, then draw into the other buffer
                         int buf = acquireRenderBuffer(1000L);
                         if (buf >= 0) {
                             // Freshest telemetry after the (possible) wait above
                             TelemetrySnapshot fresh = latestPolledSnap;
-                            if (TurzxFrameRenderer.renderHudFrame(fresh != null ? fresh : snap, buf)) {
+                            // A reconnect or /frame.jpg can arrive between two idle polls.
+                            if (fresh == null) fresh = TelemetryCollector.getLatestSnapshot();
+                            if (TurzxFrameRenderer.renderHudFrame(fresh, buf)) {
                                 queueEncodeJob(buf, cfg.usbPushEnabled && connected, needLandscape);
                                 if (!LiveTuning.parallelPipeline) {
                                     // Single-core mode: no overlap, render N+1 only after frame N is encoded
@@ -1325,7 +1595,7 @@ public class TurzxMonitorMain {
                 try {
                     FpsBench.tick(System.currentTimeMillis());
                     MonitorConfig cfg = TurzxOverlayController.getConfig();
-                    if (cfg.usbPushEnabled && !connected && !screenOffActive && latestPolledSnap != null) {
+                    if (cfg.usbPushEnabled && !connected && !screenOffActive && telemetryReady) {
                         long now = System.currentTimeMillis();
                         if ((now - lastOpenAttemptMs) >= 500L) {
                             lastOpenAttemptMs = now;
@@ -3553,7 +3823,7 @@ public class TurzxMonitorMain {
             private static Method navDecode = null;
             private static Object pTintEgo, pTintLead, pTintOther, pLamp, pLampHead, pIcon;
             private static Object pTintEgoLight, pTintLeadLight, pTintOtherLight, pLampLight, pLampHeadLight;
-            private static Method mPCubic, mPArcTo, mPAddArc;
+            private static Method mPArcTo, mPAddArc;
             private static Method mSetAlpha;
             // chase camera of the current frame
             private static float camU0, camKx, camH, camHorizon, camEgoD, camCurve;
@@ -3687,7 +3957,6 @@ public class TurzxMonitorMain {
                         paintCls.getMethod("setStrokeCap", capCls).invoke(icon, capCls.getField("ROUND").get(null));
                         paintCls.getMethod("setStrokeJoin", joinCls).invoke(icon, joinCls.getField("ROUND").get(null));
                         Class<?> pathCls = gfxClasses[9], rectFCls = gfxClasses[7];
-                        mPCubic = pathCls.getMethod("cubicTo", float.class, float.class, float.class, float.class, float.class, float.class);
                         mPArcTo = pathCls.getMethod("arcTo", rectFCls, float.class, float.class);
                         mPAddArc = pathCls.getMethod("addArc", rectFCls, float.class, float.class);
                         pLampHeadLight = lampHeadL;
@@ -3950,7 +4219,9 @@ public class TurzxMonitorMain {
             }
 
             // ---- v1.5.5 telltales right next to the speed number (always shown: dim grey when off) ----
-            static final int TT_OFF = 0xFF45484F, TT_HEAD = 0xFF3DDC84, TT_HIGH = 0xFF4C8DFF, TT_PBRAKE = 0xFFFF4D4D, TT_MIL = 0xFFF5A623;
+            static final int TT_OFF = 0xFF45484F, TT_PBRAKE = 0xFFFF4D4D, TT_MIL = 0xFFF5A623;
+            private static final String[] EV_TELLTALES = {"ttPbrake"};
+            private static final String[] ICE_TELLTALES = {"ttPbrake", "ttMil"};
 
             /** x of the first telltale: speed number's right edge + the exported gap (S:ttGap). */
             static float telltaleX(Layout l, float speedTextWidth) {
@@ -3961,26 +4232,25 @@ public class TurzxMonitorMain {
             }
 
             static String[] telltaleKinds(boolean iceMode) {
-                return iceMode ? new String[]{"pbrake", "mil"} : new String[]{"pbrake"};
+                return iceMode ? ICE_TELLTALES : EV_TELLTALES;
             }
 
-            /** Draw active telltales beside speed: parking brake (+ MIL on ICE). Headlight/high-beam removed in v1.5.16. */
+            /** Anchor the first icon to the measured speed and preserve the layout's relative spacing. */
             private static void drawTelltales(Object c, String speedText, boolean pbrake,
                                               boolean iceMode, boolean milOn) throws Exception {
-                float[] r0 = L.rect("ttHead"), r1 = L.rect("ttHigh"), r2 = L.rect("ttPbrake"), r3 = L.rect("ttMil");
                 Field f = L.fields.get("speed");
-                if (r0 == null || r1 == null || r2 == null || f == null || pIcon == null) return;
+                if (f == null || pIcon == null) return;
                 float x0 = telltaleX(L, measure(fit(speedText, f.size, f.bold, f.maxW), f.size, f.bold));
-                float step = r1[0] - r0[0];
-                if (step <= 0f) step = r2[2] * 1.25f;
-                int[] ids = iceMode ? new int[]{2, 3} : new int[]{2};
-                boolean[] on = {pbrake, milOn};
-                int[] col = lightTheme
-                        ? new int[]{0xFFDC2626, 0xFFD97706}
-                        : new int[]{TT_PBRAKE, TT_MIL};
                 int offCol = lightTheme ? 0xFFB6BECC : TT_OFF;
-                for (int i = 0; i < ids.length; i++) {
-                    drawTelltaleIcon(c, ids[i], x0 + i * step, r0[1], r2[2], on[i] ? col[i] : offCol);
+                float[] first = null;
+                for (String key : telltaleKinds(iceMode)) {
+                    float[] r = L.rect(key);
+                    if (r == null) continue;
+                    if (first == null) first = r;
+                    boolean mil = "ttMil".equals(key);
+                    boolean on = mil ? milOn : pbrake;
+                    int color = mil ? (lightTheme ? 0xFFD97706 : TT_MIL) : (lightTheme ? 0xFFDC2626 : TT_PBRAKE);
+                    drawTelltaleIcon(c, mil, x0 + (r[0] - first[0]), r[1], r[2], on ? color : offCol);
                 }
             }
 
@@ -4206,32 +4476,13 @@ public class TurzxMonitorMain {
                 }
             }
 
-            /** ISO-style icons on a 32-unit grid (same paths as the mockup's ICON.lowBeam / highBeam / pbrake / mil). */
-            private static void drawTelltaleIcon(Object c, int kind, float x, float y, float size, int color) throws Exception {
+            /** Parking brake and MIL on the mockup's 32-unit grid. */
+            private static void drawTelltaleIcon(Object c, boolean mil, float x, float y, float size, int color) throws Exception {
                 float u = size / 32f;
                 mSetColor.invoke(pIcon, color);
-                mSetStrokeW.invoke(pIcon, (kind == 2 ? 2.3f : (kind == 3 ? 2.2f : 2.4f)) * u);
+                mSetStrokeW.invoke(pIcon, (mil ? 2.2f : 2.3f) * u);
                 mPReset.invoke(path);
-                if (kind < 2) {
-                    // lamp body (D shape)
-                    mPMove.invoke(path, x + 17 * u, y + 7 * u);
-                    mPCubic.invoke(path, x + 23 * u, y + 7 * u, x + 28 * u, y + 11 * u, x + 28 * u, y + 16 * u);
-                    mPCubic.invoke(path, x + 28 * u, y + 21 * u, x + 23 * u, y + 25 * u, x + 17 * u, y + 25 * u);
-                    mPCubic.invoke(path, x + 15.4f * u, y + 25 * u, x + 14.6f * u, y + 21 * u, x + 14.6f * u, y + 16 * u);
-                    mPCubic.invoke(path, x + 14.6f * u, y + 11 * u, x + 15.4f * u, y + 7 * u, x + 17 * u, y + 7 * u);
-                    mPClose.invoke(path);
-                    if (kind == 0) {          // low beam: rays tilted down
-                        for (float ry : new float[]{10.5f, 15f, 19.5f}) {
-                            mPMove.invoke(path, x + 11 * u, y + ry * u);
-                            mPLine.invoke(path, x + 4 * u, y + (ry + 2.2f) * u);
-                        }
-                    } else {                  // high beam: horizontal rays
-                        for (float ry : new float[]{10.5f, 14.5f, 18.5f, 22.5f}) {
-                            mPMove.invoke(path, x + 11 * u, y + ry * u);
-                            mPLine.invoke(path, x + 4 * u, y + ry * u);
-                        }
-                    }
-                } else if (kind == 2) {
+                if (!mil) {
                     // parking brake: circle, side arcs, letter P
                     mSetRf.invoke(rf, x + 7.4f * u, y + 7.4f * u, x + 24.6f * u, y + 24.6f * u);
                     mPAddArc.invoke(path, rf, 0f, 359.9f);
@@ -6262,6 +6513,11 @@ public class TurzxMonitorMain {
 
     public static final class TelemetryCollector {
         private static final TelemetrySnapshot liveSnapshot = new TelemetrySnapshot();
+        private static final SysMonitorFile sysMonitorFile =
+                new SysMonitorFile(SHARED_SYSMONITOR_JSON_PATH, LEGACY_SYSMONITOR_JSON_PATH);
+        private static final CarrotBridgeFile carrotBridgeFile =
+                new CarrotBridgeFile(SHARED_CARROTBRIDGE_JSON_PATH, LEGACY_CARROTBRIDGE_JSON_PATH);
+        private static final CarrotArpDiscovery arpDiscovery = new CarrotArpDiscovery();
 
         private static volatile Object hevService = null;
         private static volatile Method getHevStatusMethod = null;
@@ -7257,6 +7513,10 @@ public class TurzxMonitorMain {
         }
 
         public static TelemetrySnapshot pollSnapshot(Object sysContext) {
+            return pollSnapshot(sysContext, true);
+        }
+
+        private static synchronized TelemetrySnapshot pollSnapshot(Object sysContext, boolean publishFrame) {
             pollTick++;
             // Service (re)connection: absent services cost a ServiceManager IPC per call, so at most 1Hz
             long ensureNowMs = System.currentTimeMillis();
@@ -7264,19 +7524,18 @@ public class TurzxMonitorMain {
                 lastEnsureBinderMs = ensureNowMs;
                 ensureBinderConnections(sysContext);
             }
+            // Keep file I/O and parsing outside the lock shared with Binder, UDP and WebSocket callbacks.
+            SysMonitorValues shared = sysMonitorFile.read(System.currentTimeMillis());
+            CarrotValues bridge = carrotBridgeFile.read(System.currentTimeMillis());
             startBackgroundThreadsIfNeeded();
+            resolveCarrotIp(true);
 
+            TelemetrySnapshot snap;
+            boolean writeState;
             synchronized (liveSnapshot) {
                 liveSnapshot.hevServicePresent = (hevService != null);
-                // 0. If hkg.sysmonitor is also running, ingest its hkg_monitor_state.json (/dev/hkg_tmp first, fallback /data/local/tmp)
-                File sharedJsonFile = resolveFreshSharedFile(
-                        SHARED_SYSMONITOR_JSON_PATH, LEGACY_SYSMONITOR_JSON_PATH, 5000L, System.currentTimeMillis());
-                if (sharedJsonFile != null) {
-                    String sharedJson = readAllTextQuick(sharedJsonFile);
-                    parseSharedSysMonitorJson(sharedJson, liveSnapshot);
-                } else {
-                    requestBmsUdsIfNeededLocked();
-                }
+                if (shared != null) shared.apply(liveSnapshot);
+                else requestBmsUdsIfNeededLocked();
 
                 pollHevServiceLocked();
                 pollPowerAndIgnLocked();
@@ -7284,7 +7543,7 @@ public class TurzxMonitorMain {
                 pollDatcServiceLocked();
                 pollGearLocked();
                 pollMediaNowPlayingLocked();
-                pollCarrotBridgeAndArpLocked();
+                carrotBridgeFile.merge(bridge, liveSnapshot);
 
                 long nowMs = System.currentTimeMillis();
                 String curTitle = liveSnapshot.mediaTitle != null ? liveSnapshot.mediaTitle : "";
@@ -7316,17 +7575,19 @@ public class TurzxMonitorMain {
                     liveSnapshot.carrotConnected = false;
                 }
 
-                TelemetrySnapshot snap = copySnapshotLocked();
-                // Shared state JSON: 1Hz, tmp+rename without fsync (was every 3rd frame with fsync on the render thread)
-                if (nowMs - lastStateJsonWriteMs >= 1000L) {
-                    lastStateJsonWriteMs = nowMs;
-                    try {
-                        writeBytesNoSync(new File(TURZX_JSON_STATE_PATH), formatTelemetryJson(snap).getBytes(UTF8));
-                    } catch (Throwable ignored) {
-                    }
-                }
-                return snap;
+                // Web status, dashboard and diagnostics read liveSnapshot on demand even without USB.
+                // Keep the 1 Hz export and vehicle polling, only skip unconsumed frame copies.
+                writeState = nowMs - lastStateJsonWriteMs >= 1000L;
+                if (writeState) lastStateJsonWriteMs = nowMs;
+                snap = publishFrame || writeState ? copySnapshotLocked() : null;
             }
+            if (writeState) {
+                try {
+                    writeBytesNoSync(new File(TURZX_JSON_STATE_PATH), formatTelemetryJson(snap).getBytes(UTF8));
+                } catch (Throwable ignored) {
+                }
+            }
+            return publishFrame ? snap : null;
         }
 
         private static long lastEnsureBinderMs = 0L;
@@ -8504,31 +8765,63 @@ public class TurzxMonitorMain {
             }
         }
 
-        private static void pollCarrotBridgeAndArpLocked() {
-            // 1. Co-existence with HKG_5W_CarrotNavi (carrotnavi.bridge -> /dev/hkg_tmp/carrotbridge_status.json, fallback /data/local/tmp)
-            File cbFile = resolveFreshSharedFile(
-                    SHARED_CARROTBRIDGE_JSON_PATH, LEGACY_CARROTBRIDGE_JSON_PATH, 12000L, System.currentTimeMillis());
-            if (cbFile != null) {
-                String cbJson = readAllTextQuick(cbFile);
-                if (!cbJson.isEmpty()) {
-                    parseCarrotBridgeStatusJson(cbJson, liveSnapshot);
+        // Both the poller and the WebSocket client use this gate. A miss is also a result.
+        static class CarrotArpDiscovery {
+            private long lastScanMs;
+            private long retryMs;
+            private String candidate = "";
+
+            String lookup() {
+                return lookup(System.nanoTime() / 1000000L);
+            }
+
+            synchronized String lookup(long nowMs) {
+                if (retryMs != 0L && nowMs - lastScanMs < retryMs) return candidate;
+                lastScanMs = nowMs;
+                candidate = scan();
+                if (isValidRemoteCarrotIp(candidate)) {
+                    retryMs = 1000L;
+                } else {
+                    retryMs = retryMs == 0L ? 1000L : (retryMs == 1000L ? 2000L : 5000L);
+                }
+                return candidate;
+            }
+
+            String scan() {
+                return scanWlanArpCarrotIp();
+            }
+        }
+
+        private static String resolveCarrotIp(boolean refreshDisconnected) {
+            long now = System.currentTimeMillis();
+            String shared = carrotBridgeFile.sharedIp(now);
+            String ip;
+            synchronized (liveSnapshot) {
+                if (shared == null) carrotBridgeFile.releaseExpiredIp(liveSnapshot);
+                ip = liveSnapshot.carrotIp;
+                if (isValidRemoteCarrotIp(ip) && liveSnapshot.carrotConnected) return ip;
+                if (shared != null) return shared;
+                if (!refreshDisconnected && isValidRemoteCarrotIp(ip)) {
+                    return ip;
                 }
             }
-            // 2. Fallback: scan /proc/net/arp for wlan0 hotspot clients (e.g. 192.168.0.103) if carrotIp is still empty or stale
-            if (!isValidRemoteCarrotIp(liveSnapshot.carrotIp) || (!liveSnapshot.carrotConnected && (pollTick % 5 == 0))) {
-                String arpIp = scanWlanArpCarrotIp();
-                if (isValidRemoteCarrotIp(arpIp)) {
-                    liveSnapshot.carrotIp = arpIp;
+            String configured = TurzxOverlayController.getConfig().commaIp;
+            if (isValidRemoteCarrotIp(configured)) return configured;
+            if (carrotBridgeFile.hasEmptyScan(now)) return "";
+
+            String found = arpDiscovery.lookup();
+            synchronized (liveSnapshot) {
+                // A packet may have supplied a better address while /proc/net/arp was being read.
+                if (!liveSnapshot.carrotConnected && ip.equals(liveSnapshot.carrotIp) && isValidRemoteCarrotIp(found)) {
+                    liveSnapshot.carrotIp = found;
                 }
+                return liveSnapshot.carrotIp;
             }
         }
 
         private static boolean isCarrotBridgeDaemonActive() {
-            long now = System.currentTimeMillis();
-            if (resolveFreshSharedFile(SHARED_CARROTBRIDGE_JSON_PATH, LEGACY_CARROTBRIDGE_JSON_PATH, 12000L, now) != null) {
-                return true;
-            }
-            return resolveFreshSharedFile(SHARED_CARROTBRIDGE_PID_PATH, LEGACY_CARROTBRIDGE_PID_PATH, 120000L, now) != null;
+            // A PID file can outlive a crashed daemon. Use the poller's validated heartbeat instead.
+            return carrotBridgeFile.yieldPrimary(System.currentTimeMillis());
         }
 
         private static void startBackgroundThreadsIfNeeded() {
@@ -8644,6 +8937,8 @@ public class TurzxMonitorMain {
                                 }
                             }
                         } else if (line.contains("ClusterService")) {
+                            // Navigation messages share the tag but the monitor only consumes media here.
+                            if (!isClusterMediaEvent(line)) continue;
                             synchronized (liveSnapshot) {
                                 int mode = parseClusterMediaLogLine(line, liveSnapshot);
                                 if (mode >= 0) {
@@ -8661,7 +8956,8 @@ public class TurzxMonitorMain {
                                     lastRawMediaLogInfo = line.trim();
                                 }
                             }
-                        } else if (System.currentTimeMillis() - lastNativeBinderHscanRxMs > 2500L) {
+                        } else if (line.contains("onEventFromMicom")
+                                && System.currentTimeMillis() - lastNativeBinderHscanRxMs > 2500L) {
                             parseTmHscanLogLine(line, null);
                         }
                     }
@@ -8701,8 +8997,18 @@ public class TurzxMonitorMain {
                             continue;
                         }
                         String senderIp = (pkt.getAddress() != null) ? pkt.getAddress().getHostAddress() : "";
-                        boolean fromRemoteComma = isValidRemoteCarrotIp(senderIp);
                         String json = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), UTF8);
+                        boolean fromRemoteComma = !carrotBridgeFile.isLocalSender(senderIp, System.currentTimeMillis());
+                        if (port == CARROT_UDP_PORT_BROADCAST && !fromRemoteComma
+                                && json.startsWith("{\"carrotIndex\":") && json.endsWith("}")) {
+                            CarrotValues local = carrotBridgeFile.decodePacket(json);
+                            if (local.hasNavigation()) {
+                                synchronized (liveSnapshot) {
+                                    carrotBridgeFile.mergeLocalPacket(local, liveSnapshot);
+                                }
+                                continue;
+                            }
+                        }
                         synchronized (liveSnapshot) {
                             if (fromRemoteComma) {
                                 liveSnapshot.carrotIp = senderIp;
@@ -8728,29 +9034,22 @@ public class TurzxMonitorMain {
          * and decodes binary CVB1/CVS1 frames (speed, cruise, steering, lead distance, TPMS, and 3D lane polynomials).
          */
         private static void runCarrotCvs1WsClientLoop() {
+            String failedIp = null;
             while (true) {
                 Socket wsSock = null;
                 try {
-                    String ip;
-                    synchronized (liveSnapshot) {
-                        ip = liveSnapshot.carrotIp;
-                    }
-                    if (!isValidRemoteCarrotIp(ip)) {
-                        ip = TurzxOverlayController.getConfig().commaIp;
-                    }
-                    if (!isValidRemoteCarrotIp(ip)) {
-                        ip = scanWlanArpCarrotIp();
-                        if (isValidRemoteCarrotIp(ip)) {
-                            synchronized (liveSnapshot) {
-                                liveSnapshot.carrotIp = ip;
-                            }
-                        }
-                    }
+                    String ip = resolveCarrotIp(false);
                     if (!isValidRemoteCarrotIp(ip)) {
                         Thread.sleep(2500L);
                         continue;
                     }
 
+                    // A configured or bridge address can go stale after a hotspot reconnect.
+                    if (ip.equals(failedIp)) {
+                        String alternative = arpDiscovery.lookup();
+                        if (isValidRemoteCarrotIp(alternative)) ip = alternative;
+                    }
+                    failedIp = ip;
                     wsSock = new Socket();
                     wsSock.connect(new InetSocketAddress(ip, CARROT_WS_PORT), 2000);
                     wsSock.setSoTimeout(5000);
@@ -8783,6 +9082,7 @@ public class TurzxMonitorMain {
                     if (!statusLine.contains("101")) {
                         throw new RuntimeException("WS upgrade rejected: " + statusLine);
                     }
+                    failedIp = null;
                     wsSock.setSoTimeout(15000);
                     DebugManager.logEvent("CARROT_WS", "Connected to ws://" + ip + ":" + CARROT_WS_PORT + "/ws/compact_state");
 
@@ -9060,7 +9360,11 @@ public class TurzxMonitorMain {
             c.tpmsRrPsi = liveSnapshot.tpmsRrPsi;
             c.headLampStatus = liveSnapshot.headLampStatus;
             if (liveSnapshot.pathPoly != null) {
-                c.pathPoly = (float[]) liveSnapshot.pathPoly.clone();
+                if (liveSnapshot.pathPoly.length == c.pathPoly.length) {
+                    System.arraycopy(liveSnapshot.pathPoly, 0, c.pathPoly, 0, c.pathPoly.length);
+                } else {
+                    c.pathPoly = liveSnapshot.pathPoly.clone();
+                }
             }
             c.mediaSource = liveSnapshot.mediaSource;
             c.mediaTitle = liveSnapshot.mediaTitle;
@@ -14675,28 +14979,45 @@ public class TurzxMonitorMain {
      */
     public static boolean parseCarrotBridgeStatusJson(String statusJson, TelemetrySnapshot target) {
         if (statusJson == null || target == null || !statusJson.contains("{")) return false;
-        boolean updated = false;
-        String discIp = extractJsonString(statusJson, "discoveredCarrotIp");
-        if (isValidRemoteCarrotIp(discIp)) {
-            target.carrotIp = discIp.trim();
-            updated = true;
-        } else {
-            String targetsStr = extractJsonString(statusJson, "targets");
-            if (targetsStr != null && !targetsStr.isEmpty()) {
-                String[] toks = targetsStr.split("[,\\[\\]\\s]+");
-                for (int i = 0; i < toks.length; i++) {
-                    if (isValidRemoteCarrotIp(toks[i])) {
-                        target.carrotIp = toks[i].trim();
-                        updated = true;
-                        break;
-                    }
-                }
+        return new CarrotValues(statusJson, true).apply(target, false);
+    }
+
+    private static String bridgeIp(String statusJson) {
+        if (Boolean.FALSE.equals(extractJsonBool(statusJson, "commaTxEnabled"))) return null;
+        String local = extractJsonString(statusJson, "wlanIp");
+        String ip = extractJsonString(statusJson, "discoveredCarrotIp");
+        if (!Boolean.FALSE.equals(extractJsonBool(statusJson, "commaAlive")) && validBridgePeer(ip, local)) {
+            return ip.trim();
+        }
+        String targets = extractJsonString(statusJson, "targets");
+        if (targets != null && !targets.isEmpty()) {
+            for (String candidate : targets.split("[,\\[\\]\\s]+")) {
+                if (validBridgePeer(candidate, local)) return candidate.trim();
             }
         }
-        if (parseCarrotManJson(statusJson, target, false)) {
-            updated = true;
+        return null;
+    }
+
+    private static boolean validBridgePeer(String ip, String local) {
+        if (!isValidRemoteCarrotIp(ip)) return false;
+        String address = ip.trim();
+        return !address.equals(local) && validIpv4(address);
+    }
+
+    private static boolean validIpv4(String address) {
+        if (address == null || address.isEmpty()) return false;
+        int dots = 0, digits = 0, octet = 0;
+        for (int i = 0; i < address.length(); i++) {
+            char c = address.charAt(i);
+            if (c == '.' && digits > 0) {
+                dots++;
+                digits = octet = 0;
+            } else if (c >= '0' && c <= '9') {
+                octet = octet * 10 + c - '0';
+                if (++digits > 3 || octet > 255) return false;
+            } else return false;
         }
-        return updated;
+        return dots == 3 && digits > 0;
     }
 
     public static boolean parseCarrotManJson(String json, TelemetrySnapshot target) {
@@ -14705,167 +15026,207 @@ public class TurzxMonitorMain {
 
     public static boolean parseCarrotManJson(String json, TelemetrySnapshot target, boolean markConnectedIfMatched) {
         if (json == null || target == null || !json.contains("{")) return false;
-        boolean matched = false;
-        Integer vEgo = extractJsonInt(json, "v_ego_kph");
-        if (vEgo == null) vEgo = extractJsonInt(json, "vEgo");
-        if (vEgo != null) { target.carrotSpeedKph = vEgo.intValue(); matched = true; }
-        Integer nPosSpd = extractJsonInt(json, "nPosSpeed");
-        if (vEgo == null && nPosSpd != null && nPosSpd.intValue() >= 0 && nPosSpd.intValue() <= 260 && !target.carrotConnected) {
-            target.carrotSpeedKph = nPosSpd.intValue();
-            matched = true;
-        }
-        Boolean active = extractJsonBool(json, "active");
-        if (active == null) active = extractJsonBool(json, "enabled");
-        if (active != null) {
-            target.carrotEnabledKnown = true;
-            target.carrotActive = active.booleanValue();
-            matched = true;
-        }
-        Integer vCruise = extractJsonInt(json, "v_cruise_kph");
-        if (vCruise == null) vCruise = extractJsonInt(json, "vCruise");
-        if (vCruise != null) {
-            int raw = (vCruise.intValue() > 0 && vCruise.intValue() < 250) ? vCruise.intValue() : 0;
-            target.carrotCruiseRaw = raw;
-            target.carrotCruiseKph = (target.carrotEnabledKnown && !target.carrotActive) ? 0 : raw;
-            matched = true;
-        } else if (active != null && !active.booleanValue()) {
-            target.carrotCruiseKph = 0;
+        return new CarrotValues(json, false).apply(target, markConnectedIfMatched);
+    }
+
+    // Decode once. Speed fallback and cruise suppression still depend on the live Comma state at merge time.
+    static final class CarrotValues {
+        private final String ip;
+        private String atc, road;
+        private Integer vEgo, nPosSpd, vCruise, tbtDist, tbtNext, turnType, turnInfo;
+        private Boolean active;
+        private Integer sdiType, sdiSpeedLimit, sdiDistM;
+        private final long receivedMs;
+
+        CarrotValues(String json, boolean bridge) {
+            receivedMs = System.currentTimeMillis();
+            String packetIp = extractJsonString(json, "ip");
+            ip = isValidRemoteCarrotIp(packetIp) ? packetIp.trim() : (bridge ? bridgeIp(json) : null);
+            vEgo = extractJsonInt(json, "v_ego_kph");
+            if (vEgo == null) vEgo = extractJsonInt(json, "vEgo");
+            nPosSpd = extractJsonInt(json, "nPosSpeed");
+            active = extractJsonBool(json, "active");
+            if (active == null) active = extractJsonBool(json, "enabled");
+            vCruise = extractJsonInt(json, "v_cruise_kph");
+            if (vCruise == null) vCruise = extractJsonInt(json, "vCruise");
+            tbtDist = extractJsonInt(json, "tbt_dist");
+            if (tbtDist == null) tbtDist = extractJsonInt(json, "xDistToTurn");
+            if (tbtDist == null) tbtDist = extractJsonInt(json, "nTBTDist");
+            tbtNext = extractJsonInt(json, "tbt_dist_next");
+            if (tbtNext == null) tbtNext = extractJsonInt(json, "nTBTDistNext");
+            turnType = extractJsonInt(json, "nTBTTurnType");
+            if (turnType == null) turnType = extractJsonInt(json, "tbt_turn_type");
+            if (turnType == null) turnType = extractJsonInt(json, "tbtTurnType");
+            turnInfo = extractJsonInt(json, "xTurnInfo");
+            if (turnInfo == null) turnInfo = extractJsonInt(json, "tbt_turn_info");
+            atc = extractJsonString(json, "atcType");
+            if (atc != null) atc = atc.trim();
+            road = extractJsonString(json, "tbt_road");
+            if (road == null || road.isEmpty()) road = extractJsonString(json, "szTBTMainText");
+            if (road == null || road.isEmpty()) road = extractJsonString(json, "szPosRoadName");
+            readSdi(json);
         }
 
-        Integer sdiType = extractJsonInt(json, "sdi_type");
-        if (sdiType == null) sdiType = extractJsonInt(json, "xSpdType");
-        Integer sdiLim = extractJsonInt(json, "sdi_speed_limit");
-        if (sdiLim == null) sdiLim = extractJsonInt(json, "xSpdLimit");
-        Integer sdiDist = extractJsonInt(json, "sdi_dist");
-        if (sdiDist == null) sdiDist = extractJsonInt(json, "xSpdDist");
+        boolean hasNavigation() {
+            return nPosSpd != null || vEgo != null || tbtDist != null || tbtNext != null || turnType != null
+                    || turnInfo != null || sdiType != null || sdiSpeedLimit != null || sdiDistM != null || road != null;
+        }
 
-        // Support HKG_5W_CarrotNavi (CarrotPacket 7706) SDI fields (nSdiType, nSdiSpeedLimit, nSdiDist, nSdiBlockType, nRoadLimitSpeed)
-        Integer nRoadLim = extractJsonInt(json, "nRoadLimitSpeed");
-        Integer nSdiType = extractJsonInt(json, "nSdiType");
-        Integer nSdiLim = extractJsonInt(json, "nSdiSpeedLimit");
-        Integer nSdiDist = extractJsonInt(json, "nSdiDist");
-        Integer nBlockType = extractJsonInt(json, "nSdiBlockType");
-        Integer nBlockSpd = extractJsonInt(json, "nSdiBlockSpeed");
-        Integer nBlockDist = extractJsonInt(json, "nSdiBlockDist");
+        private void readSdi(String json) {
+            Integer sdiType = extractJsonInt(json, "sdi_type");
+            if (sdiType == null) sdiType = extractJsonInt(json, "xSpdType");
+            Integer sdiLim = extractJsonInt(json, "sdi_speed_limit");
+            if (sdiLim == null) sdiLim = extractJsonInt(json, "xSpdLimit");
+            Integer sdiDist = extractJsonInt(json, "sdi_dist");
+            if (sdiDist == null) sdiDist = extractJsonInt(json, "xSpdDist");
+            // Support HKG_5W_CarrotNavi (CarrotPacket 7706) SDI fields (nSdiType, nSdiSpeedLimit, nSdiDist, nSdiBlockType, nRoadLimitSpeed)
+            Integer nRoadLim = extractJsonInt(json, "nRoadLimitSpeed");
+            Integer nSdiType = extractJsonInt(json, "nSdiType");
+            Integer nSdiLim = extractJsonInt(json, "nSdiSpeedLimit");
+            Integer nSdiDist = extractJsonInt(json, "nSdiDist");
+            Integer nBlockType = extractJsonInt(json, "nSdiBlockType");
+            Integer nBlockSpd = extractJsonInt(json, "nSdiBlockSpeed");
+            Integer nBlockDist = extractJsonInt(json, "nSdiBlockDist");
+            if (sdiType != null || sdiLim != null || sdiDist != null) {
+                this.sdiType = sdiType;
+                if (sdiLim != null && sdiLim.intValue() > 0 && sdiLim.intValue() <= 140) {
+                    this.sdiSpeedLimit = sdiLim;
+                } else if (nRoadLim != null && nRoadLim.intValue() > 0 && nRoadLim.intValue() <= 140) {
+                    this.sdiSpeedLimit = nRoadLim;
+                }
+                if (sdiDist != null && sdiDist.intValue() >= 0) this.sdiDistM = sdiDist;
+            } else if (nSdiType != null || nRoadLim != null) {
+                int roadLim = (nRoadLim != null && nRoadLim.intValue() > 0 && nRoadLim.intValue() <= 140) ? nRoadLim.intValue() : 0;
+                boolean isSection = (nSdiType != null && nSdiType.intValue() == 4) || (nBlockType != null && nBlockType.intValue() > 0);
+                int camLim = (nSdiLim != null && nSdiLim.intValue() > 0 && nSdiLim.intValue() <= 135) ? nSdiLim.intValue() : 0;
+                int camDist = (nSdiDist != null && nSdiDist.intValue() > 0 && nSdiDist.intValue() < 1023) ? nSdiDist.intValue() : 0;
+                if (isSection) {
+                    int secLim = (nBlockSpd != null && nBlockSpd.intValue() > 0 && nBlockSpd.intValue() <= 135)
+                            ? nBlockSpd.intValue() : (camLim > 0 ? camLim : roadLim);
+                    int secDist = (nBlockDist != null && nBlockDist.intValue() > 0 && nBlockDist.intValue() < 65535)
+                            ? nBlockDist.intValue() : Math.max(camDist, 100);
+                    this.sdiType = 4;
+                    this.sdiSpeedLimit = secLim;
+                    this.sdiDistM = secDist;
+                } else if (nSdiType != null && nSdiType.intValue() >= 0 && camLim > 0 && camDist > 0) {
+                    this.sdiType = (nSdiType.intValue() == 0) ? 1 : nSdiType.intValue();
+                    this.sdiSpeedLimit = camLim;
+                    this.sdiDistM = camDist;
+                } else {
+                    this.sdiType = -1;
+                    this.sdiSpeedLimit = roadLim;
+                    this.sdiDistM = 0;
+                }
+            }
+        }
 
-        if (sdiType != null || sdiLim != null || sdiDist != null) {
-            if (sdiType != null) { target.carrotSdiType = sdiType.intValue(); matched = true; }
-            if (sdiLim != null && sdiLim.intValue() > 0 && sdiLim.intValue() <= 140) {
-                target.carrotSdiSpeedLimit = sdiLim.intValue();
-                matched = true;
-            } else if (nRoadLim != null && nRoadLim.intValue() > 0 && nRoadLim.intValue() <= 140) {
-                target.carrotSdiSpeedLimit = nRoadLim.intValue();
+        boolean applySpeed(TelemetrySnapshot target) {
+            if (vEgo != null) target.carrotSpeedKph = vEgo;
+            else if (nPosSpd != null && nPosSpd >= 0 && nPosSpd <= 260 && !target.carrotConnected) {
+                target.carrotSpeedKph = nPosSpd;
+            } else return false;
+            return true;
+        }
+
+        boolean apply(TelemetrySnapshot target, boolean markConnectedIfMatched) {
+            boolean matched = applySpeed(target);
+            if (ip != null) { target.carrotIp = ip; matched = true; }
+            if (active != null) {
+                target.carrotEnabledKnown = true;
+                target.carrotActive = active.booleanValue();
                 matched = true;
             }
-            if (sdiDist != null && sdiDist.intValue() >= 0) { target.carrotSdiDistM = sdiDist.intValue(); matched = true; }
-        } else if (nSdiType != null || nRoadLim != null) {
-            int roadLim = (nRoadLim != null && nRoadLim.intValue() > 0 && nRoadLim.intValue() <= 140) ? nRoadLim.intValue() : 0;
-            boolean isSection = (nSdiType != null && nSdiType.intValue() == 4) || (nBlockType != null && nBlockType.intValue() > 0);
-            int camLim = (nSdiLim != null && nSdiLim.intValue() > 0 && nSdiLim.intValue() <= 135) ? nSdiLim.intValue() : 0;
-            int camDist = (nSdiDist != null && nSdiDist.intValue() > 0 && nSdiDist.intValue() < 1023) ? nSdiDist.intValue() : 0;
-            if (isSection) {
-                int secLim = (nBlockSpd != null && nBlockSpd.intValue() > 0 && nBlockSpd.intValue() <= 135)
-                        ? nBlockSpd.intValue() : (camLim > 0 ? camLim : roadLim);
-                int secDist = (nBlockDist != null && nBlockDist.intValue() > 0 && nBlockDist.intValue() < 65535)
-                        ? nBlockDist.intValue() : Math.max(camDist, 100);
-                target.carrotSdiType = 4;
-                target.carrotSdiSpeedLimit = secLim;
-                target.carrotSdiDistM = secDist;
+            if (vCruise != null) {
+                int raw = (vCruise.intValue() > 0 && vCruise.intValue() < 250) ? vCruise.intValue() : 0;
+                target.carrotCruiseRaw = raw;
+                target.carrotCruiseKph = (target.carrotEnabledKnown && !target.carrotActive) ? 0 : raw;
                 matched = true;
-            } else if (nSdiType != null && nSdiType.intValue() >= 0 && camLim > 0 && camDist > 0) {
-                target.carrotSdiType = (nSdiType.intValue() == 0) ? 1 : nSdiType.intValue();
-                target.carrotSdiSpeedLimit = camLim;
-                target.carrotSdiDistM = camDist;
-                matched = true;
-            } else {
-                target.carrotSdiType = -1;
-                target.carrotSdiSpeedLimit = roadLim;
-                target.carrotSdiDistM = 0;
-                matched = true;
+            } else if (active != null && !active.booleanValue()) {
+                target.carrotCruiseKph = 0;
             }
-        }
 
-        Integer tbtDist = extractJsonInt(json, "tbt_dist");
-        if (tbtDist == null) tbtDist = extractJsonInt(json, "xDistToTurn");
-        if (tbtDist == null) tbtDist = extractJsonInt(json, "nTBTDist");
-        if (tbtDist != null && tbtDist.intValue() >= 0) {
-            target.carrotTbtDistM = tbtDist.intValue();
-            if (tbtDist.intValue() == 0) {
-                target.carrotTbtTurnType = -1;
-                target.carrotTbtTurnInfo = -1;
+            if (sdiType != null) { target.carrotSdiType = sdiType; matched = true; }
+            if (sdiSpeedLimit != null) { target.carrotSdiSpeedLimit = sdiSpeedLimit; matched = true; }
+            if (sdiDistM != null) { target.carrotSdiDistM = sdiDistM; matched = true; }
+            if (tbtDist != null && tbtDist.intValue() >= 0) {
+                target.carrotTbtDistM = tbtDist.intValue();
+                if (tbtDist.intValue() == 0) {
+                    target.carrotTbtTurnType = -1;
+                    target.carrotTbtTurnInfo = -1;
+                }
+                matched = true;
             }
-            matched = true;
+            if (tbtNext != null && tbtNext.intValue() >= 0) {
+                target.carrotTbtDistNextM = tbtNext.intValue();
+                matched = true;
+            }
+            if (turnType != null && turnType.intValue() >= 0) {
+                target.carrotTbtTurnType = turnType.intValue();
+                target.carrotTbtTurnTypeMs = receivedMs;
+                matched = true;
+            }
+            if (turnInfo != null && turnInfo.intValue() >= 0) {
+                target.carrotTbtTurnInfo = turnInfo.intValue();
+                target.carrotTbtTurnInfoMs = receivedMs;
+                matched = true;
+            }
+            if (atc != null) {
+                target.carrotTbtAtcType = atc;
+                matched = true;
+            }
+            if (road != null && !road.isEmpty()) { target.carrotTbtRoad = road; matched = true; }
+            if (matched && markConnectedIfMatched) target.carrotConnected = true;
+            return matched;
         }
-        Integer tbtNext = extractJsonInt(json, "tbt_dist_next");
-        if (tbtNext == null) tbtNext = extractJsonInt(json, "nTBTDistNext");
-        if (tbtNext != null && tbtNext.intValue() >= 0) {
-            target.carrotTbtDistNextM = tbtNext.intValue();
-            matched = true;
-        }
-        Integer turnType = extractJsonInt(json, "nTBTTurnType");
-        if (turnType == null) turnType = extractJsonInt(json, "tbt_turn_type");
-        if (turnType == null) turnType = extractJsonInt(json, "tbtTurnType");
-        if (turnType != null && turnType.intValue() >= 0) {
-            target.carrotTbtTurnType = turnType.intValue();
-            target.carrotTbtTurnTypeMs = System.currentTimeMillis();
-            matched = true;
-        }
-        Integer turnInfo = extractJsonInt(json, "xTurnInfo");
-        if (turnInfo == null) turnInfo = extractJsonInt(json, "tbt_turn_info");
-        if (turnInfo != null && turnInfo.intValue() >= 0) {
-            target.carrotTbtTurnInfo = turnInfo.intValue();
-            target.carrotTbtTurnInfoMs = System.currentTimeMillis();
-            matched = true;
-        }
-        String atc = extractJsonString(json, "atcType");
-        if (atc != null) {
-            target.carrotTbtAtcType = atc.trim();
-            matched = true;
-        }
-        String road = extractJsonString(json, "tbt_road");
-        if (road == null || road.isEmpty()) road = extractJsonString(json, "szTBTMainText");
-        if (road == null || road.isEmpty()) road = extractJsonString(json, "szPosRoadName");
-        if (road != null && !road.isEmpty()) { target.carrotTbtRoad = road; matched = true; }
-        String ip = extractJsonString(json, "ip");
-        if (isValidRemoteCarrotIp(ip)) { target.carrotIp = ip.trim(); matched = true; }
-        if (matched && markConnectedIfMatched) target.carrotConnected = true;
-        return matched;
     }
 
     public static void parseSharedSysMonitorJson(String json, TelemetrySnapshot target) {
         if (json == null || target == null || !json.contains("\"ok\":true")) return;
-        Double soc = extractJsonDouble(json, "soc");
-        if (soc != null && soc.doubleValue() >= 0.0) target.displaySocPct = soc.doubleValue();
-        Double bmsSoc = extractJsonDouble(json, "bmsSoc");
-        if (bmsSoc != null && bmsSoc.doubleValue() >= 0.0) target.bmsSocPct = bmsSoc.doubleValue();
-        Double soh = extractJsonDouble(json, "soh");
-        if (soh != null && soh.doubleValue() > 0.0) target.sohPct = soh.doubleValue();
-        Double remKwh = extractJsonDouble(json, "remainKwh");
-        if (remKwh != null && remKwh.doubleValue() > 0.0) target.remainEnergyKwh = remKwh.doubleValue();
-        Integer dte = extractJsonInt(json, "dteKm");
-        if (dte != null && dte.intValue() > 0) target.dteKm = dte.intValue();
-        Double avgEcon = extractJsonDouble(json, "avgEcon");
-        if (avgEcon != null && avgEcon.doubleValue() > 0.0) target.avgEconomyKmKwh = avgEcon.doubleValue();
-        Double packV = extractJsonDouble(json, "packV");
-        if (packV != null && packV.doubleValue() > 0.0) target.packVoltV = packV.doubleValue();
-        Double packA = extractJsonDouble(json, "packA");
-        if (packA != null) { target.packCurrA = packA.doubleValue(); target.hasPackCurrent = true; }
-        Double cellMax = extractJsonDouble(json, "cellMaxV");
-        if (cellMax != null && cellMax.doubleValue() > 0.0) target.cellMaxVoltV = cellMax.doubleValue();
-        Double cellMin = extractJsonDouble(json, "cellMinV");
-        if (cellMin != null && cellMin.doubleValue() > 0.0) target.cellMinVoltV = cellMin.doubleValue();
-        Integer cellDiff = extractJsonInt(json, "cellDiffMv");
-        if (cellDiff != null && cellDiff.intValue() >= 0) target.cellDiffMv = cellDiff.intValue();
-        Integer battT = extractJsonInt(json, "battTempC");
-        if (battT != null) target.battMinTempC = battT;
-        Double inCar = extractJsonDouble(json, "inCarTempC");
-        if (inCar != null && inCar.doubleValue() > -50.0) target.inCarTempC = inCar.doubleValue();
-        Double outT = extractJsonDouble(json, "outdoorTempC");
-        if (outT != null && outT.doubleValue() > -50.0) target.outdoorTempC = outT.doubleValue();
-        Boolean fDef = extractJsonBool(json, "frontDefog");
-        if (fDef != null) target.hvacFrontDefog = fDef.booleanValue();
-        Boolean rDef = extractJsonBool(json, "rearDefog");
-        if (rDef != null) target.hvacRearDefog = rDef.booleanValue();
+        new SysMonitorValues(json).apply(target);
+    }
+
+    static final class SysMonitorValues {
+        private final Double soc, bmsSoc, soh, remKwh, avgEcon, packV, packA, cellMax, cellMin, inCar, outT;
+        private final Integer dte, cellDiff, battT;
+        private final Boolean fDef, rDef;
+
+        SysMonitorValues(String json) {
+            soc = extractJsonDouble(json, "soc");
+            bmsSoc = extractJsonDouble(json, "bmsSoc");
+            soh = extractJsonDouble(json, "soh");
+            remKwh = extractJsonDouble(json, "remainKwh");
+            dte = extractJsonInt(json, "dteKm");
+            avgEcon = extractJsonDouble(json, "avgEcon");
+            packV = extractJsonDouble(json, "packV");
+            packA = extractJsonDouble(json, "packA");
+            cellMax = extractJsonDouble(json, "cellMaxV");
+            cellMin = extractJsonDouble(json, "cellMinV");
+            cellDiff = extractJsonInt(json, "cellDiffMv");
+            battT = extractJsonInt(json, "battTempC");
+            inCar = extractJsonDouble(json, "inCarTempC");
+            outT = extractJsonDouble(json, "outdoorTempC");
+            fDef = extractJsonBool(json, "frontDefog");
+            rDef = extractJsonBool(json, "rearDefog");
+        }
+
+        void apply(TelemetrySnapshot target) {
+            if (soc != null && soc.doubleValue() >= 0.0) target.displaySocPct = soc.doubleValue();
+            if (bmsSoc != null && bmsSoc.doubleValue() >= 0.0) target.bmsSocPct = bmsSoc.doubleValue();
+            if (soh != null && soh.doubleValue() > 0.0) target.sohPct = soh.doubleValue();
+            if (remKwh != null && remKwh.doubleValue() > 0.0) target.remainEnergyKwh = remKwh.doubleValue();
+            if (dte != null && dte.intValue() > 0) target.dteKm = dte.intValue();
+            if (avgEcon != null && avgEcon.doubleValue() > 0.0) target.avgEconomyKmKwh = avgEcon.doubleValue();
+            if (packV != null && packV.doubleValue() > 0.0) target.packVoltV = packV.doubleValue();
+            if (packA != null) { target.packCurrA = packA.doubleValue(); target.hasPackCurrent = true; }
+            if (cellMax != null && cellMax.doubleValue() > 0.0) target.cellMaxVoltV = cellMax.doubleValue();
+            if (cellMin != null && cellMin.doubleValue() > 0.0) target.cellMinVoltV = cellMin.doubleValue();
+            if (cellDiff != null && cellDiff.intValue() >= 0) target.cellDiffMv = cellDiff.intValue();
+            if (battT != null) target.battMinTempC = battT;
+            if (inCar != null && inCar.doubleValue() > -50.0) target.inCarTempC = inCar.doubleValue();
+            if (outT != null && outT.doubleValue() > -50.0) target.outdoorTempC = outT.doubleValue();
+            if (fDef != null) target.hvacFrontDefog = fDef.booleanValue();
+            if (rDef != null) target.hvacRearDefog = rDef.booleanValue();
+        }
     }
 
     public static String formatTelemetryJson(TelemetrySnapshot ev) {
@@ -15638,6 +15999,10 @@ public class TurzxMonitorMain {
             }
         }
         return s;
+    }
+
+    static boolean isClusterMediaEvent(String line) {
+        return line.contains("updateFile") || line.contains("updateCluster") || line.contains("setCurrentMode =");
     }
 
     public static int parseClusterMediaLogLine(String line, TelemetrySnapshot target) {
@@ -16788,14 +17153,24 @@ public class TurzxMonitorMain {
         return d != null ? Integer.valueOf((int) Math.round(d.doubleValue())) : null;
     }
 
+    // Search for a complete field name without allocating a quoted key for every lookup.
+    private static int jsonValueStart(String json, String key) {
+        int len = json.length();
+        for (int i = json.indexOf(key); i >= 0; i = json.indexOf(key, i + 1)) {
+            int end = i + key.length();
+            if (i == 0 || json.charAt(i - 1) != '"' || end >= len || json.charAt(end) != '"') continue;
+            int pos = end + 1;
+            while (pos < len && Character.isWhitespace(json.charAt(pos))) pos++;
+            if (pos == len || json.charAt(pos++) != ':') continue;
+            while (pos < len && Character.isWhitespace(json.charAt(pos))) pos++;
+            return pos < len ? pos : -1;
+        }
+        return -1;
+    }
+
     private static Double extractJsonDouble(String json, String key) {
-        String pat = "\"" + key + "\"";
-        int idx = json.indexOf(pat);
-        if (idx < 0) return null;
-        int colon = json.indexOf(':', idx + pat.length());
-        if (colon < 0) return null;
-        int i = colon + 1;
-        while (i < json.length() && Character.isWhitespace(json.charAt(i))) i++;
+        int i = jsonValueStart(json, key);
+        if (i < 0) return null;
         int start = i;
         if (i < json.length() && (json.charAt(i) == '-' || json.charAt(i) == '+')) i++;
         while (i < json.length() && (Character.isDigit(json.charAt(i)) || json.charAt(i) == '.')) i++;
@@ -16808,25 +17183,21 @@ public class TurzxMonitorMain {
     }
 
     private static Boolean extractJsonBool(String json, String key) {
-        String pat = "\"" + key + "\"";
-        int idx = json.indexOf(pat);
-        if (idx < 0) return null;
-        int colon = json.indexOf(':', idx + pat.length());
-        if (colon < 0) return null;
-        String rem = json.substring(colon + 1).trim().toLowerCase(Locale.US);
-        if (rem.startsWith("true") || rem.startsWith("1")) return Boolean.TRUE;
-        if (rem.startsWith("false") || rem.startsWith("0")) return Boolean.FALSE;
+        int i = jsonValueStart(json, key);
+        if (i < 0) return null;
+        if (json.charAt(i) == '1' || json.regionMatches(true, i, "true", 0, 4)) return Boolean.TRUE;
+        if (json.charAt(i) == '0' || json.regionMatches(true, i, "false", 0, 5)) return Boolean.FALSE;
         return null;
     }
 
     private static String extractJsonString(String json, String key) {
-        String pat = "\"" + key + "\"";
-        int idx = json.indexOf(pat);
-        if (idx < 0) return null;
-        int colon = json.indexOf(':', idx + pat.length());
-        if (colon < 0) return null;
-        int q1 = json.indexOf('"', colon + 1);
+        int q1 = jsonValueStart(json, key);
         if (q1 < 0) return null;
+        if (json.charAt(q1) == '[') {
+            q1++;
+            while (q1 < json.length() && Character.isWhitespace(json.charAt(q1))) q1++;
+        }
+        if (q1 >= json.length() || json.charAt(q1) != '"') return null;
         int q2 = json.indexOf('"', q1 + 1);
         if (q2 < 0) return null;
         return json.substring(q1 + 1, q2);
@@ -18179,9 +18550,9 @@ public class TurzxMonitorMain {
             for (String lay : new String[]{"tesla_layout_92.txt", "tesla_layout_123.txt"}) {
                 byte[] lb = TurzxFrameRenderer.readJarAssetBytesPublic(lay);
                 TurzxFrameRenderer.TeslaHud.Layout tl = TurzxFrameRenderer.TeslaHud.parseLayout(new String(lb, UTF8));
-                float[] t0 = tl.rect("ttHead"), t1 = tl.rect("ttHigh"), t2 = tl.rect("ttPbrake");
-                assertTrue(t0 != null && t1 != null && t2 != null && t1[0] > t0[0] && t2[0] > t1[0]
-                        && tl.sizes.get("ttGap") != null, "telltales: rects + gap in " + lay);
+                float[] pb = tl.rect("ttPbrake");
+                assertTrue(pb != null && pb[2] > 0f && pb[3] > 0f && tl.sizes.get("ttGap") != null,
+                        "telltales: parking brake + gap in " + lay);
                 float xNarrow = TurzxFrameRenderer.TeslaHud.telltaleX(tl, 30f), xWide = TurzxFrameRenderer.TeslaHud.telltaleX(tl, 90f);
                 assertTrue(Math.abs((xWide - xNarrow) - 60f) < 0.01f, "telltales follow the speed width");
             }
@@ -18257,10 +18628,14 @@ public class TurzxMonitorMain {
                     assertTrue(ilay.fields.containsKey("runTime") && ilay.fields.containsKey("idleTime")
                             && ilay.fields.containsKey("odoKm"), "ice: 12.3 Row 2 fields");
                 }
-                String[] needIceR = {"viz", "fuelPill", "rpm", "art", "ttHead", "ttHigh", "ttPbrake", "ttMil"};
+                String[] needIceR = {"viz", "fuelPill", "rpm", "art", "ttPbrake", "ttMil"};
                 for (int k = 0; k < needIceR.length; k++) {
                     assertTrue(ilay.rect(needIceR[k]) != null, "ice: " + iceLayouts[i] + " rect " + needIceR[k]);
                 }
+                float[] pb = ilay.rect("ttPbrake"), mil = ilay.rect("ttMil");
+                assertTrue(ilay.sizes.get("ttGap") != null && pb[2] > 0f && pb[3] > 0f
+                        && mil[2] > 0f && mil[3] > 0f && mil[0] >= pb[0] + pb[2],
+                        "ice: parking brake and MIL must not overlap in " + iceLayouts[i]);
                 assertTrue(!"rpm".equals("kW") && "rpm".equals(ilay.fields.get("rpm").unit), "ice: rpm unit in " + iceLayouts[i]);
             }
             for (String ib : new String[]{"tesla_base_ice.png", "tesla_base_ice_720.png"}) {
@@ -18546,9 +18921,9 @@ public class TurzxMonitorMain {
         // v1.5.16: telltales removal, cruise CANCEL suppression (incl. MADS & park), and TBT maneuver decoding
         String[] evTt = TurzxFrameRenderer.TeslaHud.telltaleKinds(false);
         String[] iceTt = TurzxFrameRenderer.TeslaHud.telltaleKinds(true);
-        assertTrue(evTt.length == 1 && "pbrake".equals(evTt[0]),
+        assertTrue(evTt.length == 1 && "ttPbrake".equals(evTt[0]),
                 "v1.5.16 telltales: EV has only pbrake (head/high removed)");
-        assertTrue(iceTt.length == 2 && "pbrake".equals(iceTt[0]) && "mil".equals(iceTt[1]),
+        assertTrue(iceTt.length == 2 && "ttPbrake".equals(iceTt[0]) && "ttMil".equals(iceTt[1]),
                 "v1.5.16 telltales: ICE has pbrake+mil (head/high removed)");
 
         TelemetrySnapshot cSnap = new TelemetrySnapshot();

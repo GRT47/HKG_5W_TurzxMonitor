@@ -825,12 +825,86 @@ LEGACY_OTA_B64_LIMIT = 4 * 1024 * 1024
 OTA_B64_MARGIN = 128 * 1024
 
 
+def _unfilter_rgb8(data: bytes, width: int, height: int) -> bytearray:
+    """Undo PNG row predictors and emit the same RGB samples with filter 0."""
+    stride = 1 + width * 3
+    if len(data) != stride * height:
+        raise ValueError("Unexpected RGB PNG scanline length")
+    result = bytearray()
+    # Three leading zero bytes supply the missing left pixel on each row.
+    prev = bytearray(3 + width * 3)
+    for start in range(0, len(data), stride):
+        kind = data[start]
+        row = bytearray(3) + data[start + 1 : start + stride]
+        if kind == 1:  # Sub
+            for i in range(3, len(row)):
+                row[i] = (row[i] + row[i - 3]) & 255
+        elif kind == 2:  # Up
+            for i in range(3, len(row)):
+                row[i] = (row[i] + prev[i]) & 255
+        elif kind == 3:  # Average
+            for i in range(3, len(row)):
+                row[i] = (row[i] + (row[i - 3] + prev[i]) // 2) & 255
+        elif kind == 4:  # Paeth, resolving ties in left, above, upper-left order
+            for i in range(3, len(row)):
+                a, b, c = row[i - 3], prev[i], prev[i - 3]
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                predictor = a if pa <= pb and pa <= pc else b if pb <= pc else c
+                row[i] = (row[i] + predictor) & 255
+        elif kind != 0:
+            raise ValueError(f"Invalid PNG row filter {kind}")
+        result.append(0)
+        result.extend(row[3:])
+        prev = row
+    return result
+
+
+def _repack_hud_png(data: bytes) -> bytes:
+    """Recompress plain, non-interlaced RGB8 layers. Leave other PNGs and metadata intact."""
+    if (
+        not data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+        or data[24:29] != b"\x08\x02\x00\x00\x00"
+        or not data.endswith(png_chunk(b"IEND", b""))
+    ):
+        return data
+    if data[8:33] != png_chunk(b"IHDR", data[16:29]):
+        raise ValueError("Invalid PNG header checksum")
+    width, height = struct.unpack_from(">II", data, 16)
+    pos = 33  # PNG signature + IHDR
+    stream = bytearray()
+    while pos < len(data) - 12:
+        size, tag = struct.unpack_from(">I4s", data, pos)
+        if tag != b"IDAT":
+            return data  # Do not strip ancillary chunks or re-encode animated PNGs.
+        end = pos + size + 12
+        if end > len(data) - 12 or data[pos:end] != png_chunk(tag, data[pos + 8 : end - 4]):
+            raise ValueError("Invalid PNG IDAT length or checksum")
+        stream.extend(data[pos + 8 : end - 4])
+        pos = end
+    rows = _unfilter_rgb8(zlib.decompress(stream), width, height)
+    return data[:33] + png_chunk(b"IDAT", zlib.compress(rows, 9)) + data[-12:]
+
+
 def optimize_png_assets(assets_dir: Path) -> None:
-    """Lossless PNG recompression (oxipng; pixels unchanged). Install with: pip install pyoxipng"""
+    """Losslessly compress staged PNGs with oxipng or the standard library."""
     try:
         import oxipng  # type: ignore
     except ImportError:
-        print("WARNING: pyoxipng not installed -> PNG assets not optimized (pip install pyoxipng)")
+        # The six large Tesla layers have long runs of flat colour that compress best unfiltered.
+        saved = count = 0
+        for png in sorted(assets_dir.glob("tesla_*.png")):
+            if not png.name.startswith(("tesla_base", "tesla_active")):
+                continue
+            original = png.read_bytes()
+            packed = _repack_hud_png(original)
+            # Compare DEFLATE sizes inside the JAR, which determines the OTA size.
+            reduction = len(zlib.compress(original)) - len(zlib.compress(packed))
+            if reduction > 0:
+                png.write_bytes(packed)
+                saved += reduction
+                count += 1
+        print(f"PNG assets optimized (lossless, stdlib): {count} layers, {saved} JAR bytes saved")
         return
     before = after = 0
     for png in sorted(assets_dir.glob("*.png")):
