@@ -595,9 +595,11 @@ public final class TelemetryClient {
                 float rl = bb.getFloat(base + 65), rr = bb.getFloat(base + 69);
 
                 float refMs = (!Float.isNaN(vEgoClusterMs) && vEgoClusterMs > 0.1f) ? vEgoClusterMs : vEgoMs;
-                if (!Float.isNaN(refMs) && refMs >= 0f && refMs <= 90f) {
+                boolean validSpeed = !Float.isNaN(refMs) && refMs >= 0f && refMs <= 90f;
+                if (validSpeed) {
                     target.speedKph = Math.round(refMs * 3.6f);
                 }
+                target.recordDriveSample(nowMs, gearShifter == 2 && validSpeed && target.speedKph > 0);
                 if (gearShifter == 1) target.gearPos = "P";
                 else if (gearShifter == 2) target.gearPos = "D";
                 else if (gearShifter == 3) target.gearPos = "N";

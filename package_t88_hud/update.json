@@ -1,8 +1,8 @@
 {
   "package": "com.hkg.huddisplay",
-  "versionCode": 109,
-  "versionName": "1.0.9",
-  "apkUrl": "https://github.com/GRT47/HKG_5W_TurzxMonitor/releases/download/hud-v1.0.9/HkgHudDisplay.apk",
-  "sha256": "cb20c3b9b954a6d4fd9228cd2e7027f25f890f5d2889b2a98da920787ccf01d4",
-  "notes": "당근비전 실시간 카메라 뷰 위에 보정 기반 AR 주행 라인·차선·도로 경계선 및 앞차(레이더/비전) 인식 마커 기본 표시 추가, CVF1 프레임 동기화 및 ON/OFF 토글 지원"
+  "versionCode": 110,
+  "versionName": "1.0.10",
+  "apkUrl": "https://github.com/GRT47/HKG_5W_TurzxMonitor/releases/download/hud-v1.0.10/HkgHudDisplay.apk",
+  "sha256": "e6cb33a781fe1e756dbd712dc0a5b29c1ff479ef2f166da8b75c5ea3dcd34057",
+  "notes": "당근비전을 켜면 D단 주행 중에만 카메라와 AR이 표시됩니다. 정차·주차 시 기존 차량 화면으로 0.45초 동안 부드럽게 전환되며 영상 테두리 그라데이션을 제거했습니다. P단에서도 재생 중인 미디어의 이퀄라이저 효과가 유지됩니다."
 }

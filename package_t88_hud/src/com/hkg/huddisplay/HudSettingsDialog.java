@@ -508,7 +508,7 @@ public final class HudSettingsDialog {
         boolean cvAr = prefs.getBoolean(MainActivity.KEY_CARROT_VISION_AR, true);
         String cvStatus = host.carrotVisionStatusText();
         cvCard.addView(makeToggleRow(
-                "주행 화면에 당근비전 영상 표시 (964×604 H.264)",
+                "D단 주행 중에만 당근비전 영상 표시 (964×604 H.264)",
                 "콤마 CarrotVisionEnabled=1 필요 · 상태: " + cvStatus,
                 cvOn,
                 checked -> {

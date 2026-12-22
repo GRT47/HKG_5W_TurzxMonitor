@@ -145,6 +145,32 @@ public final class HudState {
     public String commaIp = "";
     public double commaHz = 0.0;
 
+    // Other WebSocket services can stay live even when carState stops arriving.
+    private static final long MOTION_TIMEOUT_MS = 1000L;
+    private long lastMovingMs;
+    private boolean driveConfirmed;
+
+    void recordDriveSample(long nowMs, boolean movingInDrive) {
+        // Confirm departure on two consecutive samples. A stop takes effect immediately.
+        driveConfirmed = movingInDrive && hasRecentMovement(nowMs);
+        lastMovingMs = movingInDrive ? nowMs : 0L;
+    }
+
+    private boolean hasRecentMovement(long nowMs) {
+        return lastMovingMs > 0L && nowMs >= lastMovingMs && nowMs - lastMovingMs < MOTION_TIMEOUT_MS;
+    }
+
+    boolean isDrivingForVision(long nowMs) {
+        return driveConfirmed && (commaDirectConnected || commaConnected)
+                && "D".equals(gearPos) && speedKph > 0 && hasRecentMovement(nowMs);
+    }
+
+    boolean canFadeOutVision(long nowMs) {
+        // Allow a normal stop or a change of view. Never linger on reverse or stale driving data.
+        return (commaDirectConnected || commaConnected) && ("P".equals(gearPos) || "N".equals(gearPos)
+                || ("D".equals(gearPos) && (speedKph == 0 || hasRecentMovement(nowMs))));
+    }
+
     // Vehicle theme / ignition state
     public boolean screenOff = false;
     public boolean hubLightTheme = false;
@@ -338,6 +364,8 @@ public final class HudState {
         c.commaDirectLastRxMs = commaDirectLastRxMs;
         c.commaIp = commaIp;
         c.commaHz = commaHz;
+        c.lastMovingMs = lastMovingMs;
+        c.driveConfirmed = driveConfirmed;
 
         c.screenOff = screenOff;
         c.hubLightTheme = hubLightTheme;
@@ -662,9 +690,8 @@ public final class HudState {
         }
 
         boolean directFresh = commaDirectConnected && (nowMs - commaDirectLastRxMs < 2500L);
-        if (!directFresh) {
-            gearPos = root.optString("gear", gearPos);
-        }
+        String reportedGear = directFresh ? null : root.optString("gear", null);
+        if (reportedGear != null) gearPos = reportedGear;
 
         JSONObject tpms = root.optJSONObject("tpms");
         if (tpms != null && !directFresh) {
@@ -766,13 +793,18 @@ public final class HudState {
         }
 
         JSONObject carrot = root.optJSONObject("carrot");
+        if (!directFresh && carrot == null) recordDriveSample(nowMs, false);
         if (carrot != null) {
             String cip = carrot.optString("ip", "");
             if (!cip.isEmpty()) commaIp = cip;
             if (!directFresh) {
                 commaConnected = carrot.optBoolean("connected", false);
                 if (commaConnected) commaLastRxMs = nowMs;
-                speedKph = carrot.optInt("speedKph", speedKph);
+                int reportedSpeed = carrot.optInt("speedKph", Integer.MIN_VALUE);
+                if (reportedSpeed != Integer.MIN_VALUE) speedKph = reportedSpeed;
+                // Cached values can still be on the dashboard when a relay field is absent.
+                recordDriveSample(nowMs, commaConnected && "D".equals(reportedGear)
+                        && reportedSpeed > 0 && reportedSpeed <= 324); // Same 90 m/s limit as carState.
                 cruiseKph = carrot.optInt("cruiseKph", cruiseKph);
                 cruiseActive = carrot.optBoolean("active", cruiseActive);
                 latActive = carrot.optBoolean("latActive", latActive);

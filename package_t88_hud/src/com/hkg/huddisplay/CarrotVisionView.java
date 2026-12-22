@@ -16,8 +16,8 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * TextureView-backed WebRTC video sink rendering Carrot Vision road H.264 frames
- * inside the HUD view stack so rounded-corner clipping, borderless edge dissolves,
- * and HWUI overlays composite cleanly without SurfaceView z-order artifacts.
+ * inside the HUD view stack so rounded-corner clipping, scene crossfades and
+ * HWUI overlays composite cleanly without SurfaceView z-order artifacts.
  */
 public final class CarrotVisionView extends TextureView
         implements TextureView.SurfaceTextureListener, VideoSink {

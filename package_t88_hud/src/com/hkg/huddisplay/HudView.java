@@ -32,7 +32,10 @@ public final class HudView extends View implements Choreographer.FrameCallback {
     private Car3dView car3dView;
     private HudOverlayView overlayView;
     private CarrotVisionClient carrotVisionClient;
-    private boolean prevVisionLive = false;
+    private static final long VISION_FADE_NS = 450_000_000L;
+    private long visionFadeNs;
+    private long lastVisionFrameNs;
+    private boolean prevVisionVisible;
 
     private boolean demoMode = false;
     private boolean demoParked = false;
@@ -242,6 +245,19 @@ public final class HudView extends View implements Choreographer.FrameCallback {
         stepFrame(frameTimeNanos);
     }
 
+    private float advanceVisionFade(long frameNs, boolean showVideo, boolean allowFadeOut) {
+        // Reverse in place on a quick stop/start. Smoothstep keeps both endpoints gentle.
+        long dt = lastVisionFrameNs == 0L ? 0L : Math.max(0L, frameNs - lastVisionFrameNs);
+        lastVisionFrameNs = frameNs;
+        if (showVideo) {
+            visionFadeNs = Math.min(VISION_FADE_NS, visionFadeNs + dt);
+        } else {
+            visionFadeNs = allowFadeOut ? Math.max(0L, visionFadeNs - dt) : 0L;
+        }
+        float t = (float) visionFadeNs / VISION_FADE_NS;
+        return t * t * (3f - 2f * t);
+    }
+
     private void stepFrame(long frameTimeNanos) {
         long nowMs = SystemClock.uptimeMillis();
         HudState snap;
@@ -269,10 +285,15 @@ public final class HudView extends View implements Choreographer.FrameCallback {
         }
         latestSnap = snap;
 
-        boolean visionLive = carrotVisionClient != null && carrotVisionClient.isLive();
-        boolean use3d = car3dEnabled && (car3dView != null) && !visionLive;
-        renderer.setCarrotVisionActive(visionLive);
-        if (carrotVisionClient != null && !visionLive) {
+        // Keep the session warm at a stop, but never fade through a lost or disabled stream.
+        long wallMs = System.currentTimeMillis();
+        boolean visionMode = carrotVisionClient != null && !demoMode && !manualMode;
+        boolean wantVision = visionMode && !renderer.isForceParkView() && snap.isDrivingForVision(wallMs);
+        boolean streamLive = visionMode && (wantVision || visionFadeNs > 0L) && carrotVisionClient.isLive();
+        float visionAlpha = advanceVisionFade(frameTimeNanos, wantVision && streamLive,
+                streamLive && snap.canFadeOutVision(wallMs));
+        boolean use3d = car3dEnabled && car3dView != null && visionAlpha < 1f;
+        if (wantVision && !streamLive) {
             CarrotVisionClient.Status cvSt = carrotVisionClient.getStatus();
             renderer.setCarrotVisionBanner(cvSt.enabled ? cvSt.badgeText() : "");
         } else {
@@ -292,13 +313,19 @@ public final class HudView extends View implements Choreographer.FrameCallback {
         if (carrotVisionClient != null) {
             carrotVisionClient.setStandby(!active);
         }
+        if (!active) {
+            visionFadeNs = 0L;
+            visionAlpha = 0f;
+        }
+        boolean visionVisible = visionAlpha > 0f;
+        renderer.setCarrotVisionActive(visionVisible);
 
         boolean light = renderer.isLightThemeActive();
         boolean ice = renderer.isIceModeActive();
         boolean parked = car3dState.parked;
         boolean active3d = use3d && active;
 
-        boolean immediateMode = !prevInit || active != prevActive || light != prevLight || ice != prevIce || visionLive != prevVisionLive;
+        boolean immediateMode = !prevInit || active != prevActive || light != prevLight || ice != prevIce || visionVisible != prevVisionVisible;
         boolean modeChanged = immediateMode || parked != prevParked || active3d != prevActive3d;
 
         // 1. Slow dashboard cards: 60fps during track transition; 30fps during EQ animation; 50ms when animated borderless style, else >= 400ms
@@ -315,13 +342,15 @@ public final class HudView extends View implements Choreographer.FrameCallback {
             invalidate();
         }
 
-        // 2. Visibility updates
+        // 2. The car and road underneath stay opaque until the camera fully covers them.
+        boolean showScene = active && visionAlpha < 1f;
         if (carrotVisionView != null) {
-            int wantCv = (active && visionLive) ? View.VISIBLE : View.INVISIBLE;
+            int wantCv = visionVisible ? View.VISIBLE : View.INVISIBLE;
+            if (carrotVisionView.getAlpha() != visionAlpha) carrotVisionView.setAlpha(visionAlpha);
             if (carrotVisionView.getVisibility() != wantCv) carrotVisionView.setVisibility(wantCv);
         }
         if (vizBgView != null) {
-            int wantViz = (active && !visionLive) ? View.VISIBLE : View.INVISIBLE;
+            int wantViz = showScene ? View.VISIBLE : View.INVISIBLE;
             if (vizBgView.getVisibility() != wantViz) vizBgView.setVisibility(wantViz);
         }
         if (overlayView != null) {
@@ -336,7 +365,7 @@ public final class HudView extends View implements Choreographer.FrameCallback {
 
         // 3. Synchronized GL -> HWUI handoff when 3D surface is active; direct draw otherwise
         boolean parkTrans = renderer.isParkTransitioning();
-        if (active3d && car3dView.isSurfaceReady()) {
+        if (active3d && car3dView.isSurfaceReady() && !visionVisible && !prevVisionVisible) {
             pendingOverlaySnap = snap;
             pendingOverlayActive3d = true;
             pendingOverlayParked = parked;
@@ -345,12 +374,15 @@ public final class HudView extends View implements Choreographer.FrameCallback {
             }
             car3dView.pushState(car3dState);
         } else {
+            // During a blend, submit video and AR on the same tick. Discard delayed GL callbacks.
+            pendingOverlaySnap = null;
+            pendingVizBgDraw = false;
             if (car3dView != null) car3dView.pushState(car3dState);
-            if (vizBgView != null && active && !visionLive && (!active3d || !parked || modeChanged || parkTrans)) {
+            if (vizBgView != null && showScene && (!active3d || !parked || modeChanged || parkTrans)) {
                 vizBgView.updateFrame(snap, active3d);
             }
             if (overlayView != null && active) {
-                overlayView.updateFrame(snap, demoMode, showStatusPill, active3d, parked, visionLive);
+                overlayView.updateFrame(snap, demoMode, showStatusPill, active3d && !visionVisible, parked, visionAlpha);
             }
         }
 
@@ -360,7 +392,7 @@ public final class HudView extends View implements Choreographer.FrameCallback {
         prevLight = light;
         prevIce = ice;
         prevActive3d = active3d;
-        prevVisionLive = visionLive;
+        prevVisionVisible = visionVisible;
     }
 
     @Override

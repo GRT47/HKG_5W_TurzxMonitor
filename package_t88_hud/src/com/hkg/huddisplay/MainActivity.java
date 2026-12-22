@@ -181,19 +181,20 @@ public final class MainActivity extends Activity {
         vizBgView.setClipToOutline(true);
         root.addView(vizBgView, vizBgLp);
 
-        visionLp = new FrameLayout.LayoutParams(864, 576, Gravity.TOP | Gravity.START);
-        visionLp.leftMargin = 16;
-        visionLp.topMargin = 16;
-        carrotVisionView.setOutlineProvider(vizOutline);
-        carrotVisionView.setClipToOutline(true);
-        root.addView(carrotVisionView, visionLp);
-
         carLp = new FrameLayout.LayoutParams(864, 576, Gravity.TOP | Gravity.START);
         carLp.leftMargin = 16;
         carLp.topMargin = 16;
         car3dView.setOutlineProvider(vizOutline);
         car3dView.setClipToOutline(true);
         root.addView(car3dView, carLp);
+
+        // Blend video over the complete road + car scene, below the independent HUD overlays.
+        visionLp = new FrameLayout.LayoutParams(864, 576, Gravity.TOP | Gravity.START);
+        visionLp.leftMargin = 16;
+        visionLp.topMargin = 16;
+        carrotVisionView.setOutlineProvider(vizOutline);
+        carrotVisionView.setClipToOutline(true);
+        root.addView(carrotVisionView, visionLp);
 
         overlayLp = new FrameLayout.LayoutParams(864, 576, Gravity.TOP | Gravity.START);
         overlayLp.leftMargin = 16;

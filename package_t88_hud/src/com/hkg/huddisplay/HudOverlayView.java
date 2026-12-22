@@ -32,7 +32,7 @@ public final class HudOverlayView extends View {
     private boolean showStatusPill = true;
     private boolean car3dActive = false;
     private boolean parkedNow = false;
-    private boolean carrotVisionLive = false;
+    private float visionAlpha = 0f;
     private boolean carrotVisionArEnabled = true;
     private boolean prevCarrotVisionAr = false;
 
@@ -100,17 +100,17 @@ public final class HudOverlayView extends View {
 
     public void updateFrame(HudState snap, boolean demoMode, boolean showStatusPill,
                             boolean car3dActive, boolean parked) {
-        updateFrame(snap, demoMode, showStatusPill, car3dActive, parked, false);
+        updateFrame(snap, demoMode, showStatusPill, car3dActive, parked, 0f);
     }
 
     public void updateFrame(HudState snap, boolean demoMode, boolean showStatusPill,
-                            boolean car3dActive, boolean parked, boolean visionLive) {
+                            boolean car3dActive, boolean parked, float visionAlpha) {
         this.latestSnap = snap;
         this.demoMode = demoMode;
         this.showStatusPill = showStatusPill;
         this.car3dActive = car3dActive;
         this.parkedNow = parked;
-        this.carrotVisionLive = visionLive;
+        this.visionAlpha = visionAlpha;
         invalidate();
     }
 
@@ -170,13 +170,17 @@ public final class HudOverlayView extends View {
                     measuredFps, demoMode, car3dActive, parkedNow, getWidth(), getHeight()));
         }
 
-        boolean drawAr = carrotVisionLive && carrotVisionArEnabled && carrotVisionClient != null;
+        boolean drawAr = visionAlpha > 0f && carrotVisionArEnabled && carrotVisionClient != null;
         if (drawAr) {
             float sc = Math.max(0.25f, getHeight() / HudRenderer.VIZ_H);
             float cornerPx = (renderer.getHudStyle() == HudState.STYLE_CLASSIC) ? (28f * sc) : 0f;
+            // Only the AR layer follows the video. Gauges and warnings stay fully opaque.
+            int layer = visionAlpha < 1f
+                    ? canvas.saveLayerAlpha(0f, 0f, getWidth(), getHeight(), Math.round(visionAlpha * 255f)) : -1;
             carrotVisionAr.draw(canvas, getWidth(), getHeight(), latestSnap, telemetryClient,
                     carrotVisionClient.getVideoWidth(), carrotVisionClient.getVideoHeight(),
                     carrotVisionClient.getLastSyncFrameId(), cornerPx);
+            if (layer >= 0) canvas.restoreToCount(layer);
         } else if (prevCarrotVisionAr) {
             carrotVisionAr.reset();
         }
