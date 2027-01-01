@@ -25,6 +25,10 @@ public final class HudView extends View implements Choreographer.FrameCallback {
     }
 
     private TelemetryClient telemetryClient;
+    private RealityViewClient realityViewClient;
+    private final RealityViewState.RvFrame rvFrameScratch = new RealityViewState.RvFrame();
+    private boolean realityViewEnabled = true;
+    private int rvDemoScenario = 0; // -1=off, 0=intersection, 1=lanechange, 2=multilane, 3=cycle
     private ManualStateProvider manualProvider;
     private boolean manualMode = false;
     private HudVizBgView vizBgView;
@@ -48,7 +52,6 @@ public final class HudView extends View implements Choreographer.FrameCallback {
     private int trafficMode = HudState.TRAFFIC_CLEAN;
     private int hudStyle = HudState.STYLE_CLASSIC;
     private int eqStyle = HudState.EQ_BARS;
-    private boolean virtualIntersectionEnabled = true;
 
     private HudState latestSnap = new HudState();
     private final long startMs = SystemClock.uptimeMillis();
@@ -149,6 +152,17 @@ public final class HudView extends View implements Choreographer.FrameCallback {
         }
     }
 
+    public void setRealityViewClient(RealityViewClient client) {
+        this.realityViewClient = client;
+    }
+
+    public void setRealityViewOptions(boolean enabled, int demoScenario) {
+        this.realityViewEnabled = enabled;
+        this.rvDemoScenario = demoScenario;
+        this.prevInit = false;
+        forceDashboardRefresh();
+    }
+
     public void setManualStateProvider(ManualStateProvider provider) {
         this.manualProvider = provider;
     }
@@ -183,13 +197,6 @@ public final class HudView extends View implements Choreographer.FrameCallback {
         int clamped = HudState.clampEqStyle(style);
         this.eqStyle = clamped;
         this.renderer.setEqStyle(clamped);
-        forceDashboardRefresh();
-    }
-
-    public void setVirtualIntersectionEnabled(boolean enabled) {
-        this.virtualIntersectionEnabled = enabled;
-        this.renderer.setVirtualIntersectionEnabled(enabled);
-        this.prevInit = false;
         forceDashboardRefresh();
     }
 
@@ -285,6 +292,15 @@ public final class HudView extends View implements Choreographer.FrameCallback {
         }
         latestSnap = snap;
 
+        // Primary Comma UDP 7705 beacon telemetry (always active in live mode, even if Reality View 3D scene is off)
+        boolean b7705Fresh = false;
+        if (!demoMode && !manualMode && realityViewClient != null) {
+            if (telemetryClient != null) {
+                realityViewClient.setCommaIpFallback(telemetryClient.getActiveCommaIp());
+            }
+            b7705Fresh = realityViewClient.applyBeacon7705(snap, nowMs);
+        }
+
         // Keep the session warm at a stop, but never fade through a lost or disabled stream.
         long wallMs = System.currentTimeMillis();
         boolean visionMode = carrotVisionClient != null && !demoMode && !manualMode;
@@ -293,6 +309,25 @@ public final class HudView extends View implements Choreographer.FrameCallback {
         float visionAlpha = advanceVisionFade(frameTimeNanos, wantVision && streamLive,
                 streamLive && snap.canFadeOutVision(wallMs));
         boolean use3d = car3dEnabled && car3dView != null && visionAlpha < 1f;
+
+        // Reality View v1: live UDP 7707 RVB1 / :7001 SSE, or built-in animated scenario in demo mode
+        boolean rvActive = false;
+        if (realityViewEnabled && visionAlpha < 1f && !manualMode) {
+            if (demoMode && !demoParked && rvDemoScenario >= 0) {
+                double tSec = (nowMs - startMs) / 1000.0;
+                int sc = (rvDemoScenario == 3) ? (((int) (tSec / 8.0)) % 3) : rvDemoScenario;
+                RealityViewState.buildDemoFrame(tSec, sc, rvFrameScratch);
+                applyRvDemoToHudState(rvFrameScratch, snap);
+                rvActive = true;
+            } else if (!demoMode && realityViewClient != null) {
+                if (realityViewClient.sampleInterpolated(nowMs, rvFrameScratch)) {
+                    applyRvLiveToHudState(rvFrameScratch, snap, b7705Fresh);
+                    rvActive = true;
+                }
+            }
+        }
+        renderer.setRealityViewFrame(rvActive ? rvFrameScratch : null);
+
         if (wantVision && !streamLive) {
             CarrotVisionClient.Status cvSt = carrotVisionClient.getStatus();
             renderer.setCarrotVisionBanner(cvSt.enabled ? cvSt.badgeText() : "");
@@ -404,5 +439,88 @@ public final class HudView extends View implements Choreographer.FrameCallback {
     @Override
     protected void onDraw(Canvas canvas) {
         renderer.renderDashboardOnly(canvas, getWidth(), getHeight(), latestSnap);
+    }
+
+    private static void applyRvDemoToHudState(RealityViewState.RvFrame rv, HudState s) {
+        s.speedKph = Math.round(rv.vKph);
+        s.cruiseKph = Math.round(rv.vcKph);
+        s.cruiseActive = rv.active && rv.vcKph > 0f;
+        s.latActive = rv.active;
+        s.longActive = rv.active;
+        s.steerDeg = rv.steerDeg;
+        s.brakeLamp = rv.egoBrake;
+        s.lampBits = rv.egoExt.lampBits;
+        s.hasLampBits = true;
+        s.lightSw = rv.egoExt.lightSw;
+        s.headLamp = (rv.egoExt.lampBits & (RealityViewState.LAMP_HEAD_LOW | RealityViewState.LAMP_HEAD_HIGH | RealityViewState.LAMP_TAIL)) != 0;
+        s.leftBlinker = (rv.egoExt.lampBits & (RealityViewState.LAMP_LEFT_BLINKER | RealityViewState.LAMP_HAZARD)) != 0;
+        s.rightBlinker = (rv.egoExt.lampBits & (RealityViewState.LAMP_RIGHT_BLINKER | RealityViewState.LAMP_HAZARD)) != 0;
+        s.leftBlindspot = rv.egoExt.bsmLeft;
+        s.rightBlindspot = rv.egoExt.bsmRight;
+        s.sdiSpeedLimit = rv.limKph;
+        s.commaConnected = true;
+        s.commaDirectConnected = true;
+        // Derive approximate curvature from pathY for chase camera tracking
+        float y20 = RealityViewState.evalGridY(rv.pathY, 20f);
+        float y40 = RealityViewState.evalGridY(rv.pathY, 40f);
+        s.curveC2 = Math.max(-0.008f, Math.min(0.008f, (y40 - 2f * y20) / 400f));
+        if (rv.nSig > 0) {
+            int st = rv.sigs[0].state;
+            s.trafficState = (st == RealityViewState.SIG_RED || st == RealityViewState.SIG_YELLOW)
+                    ? HudState.TL_RED : (st == RealityViewState.SIG_LEFT_GREEN ? HudState.TL_LEFT
+                    : (st >= RealityViewState.SIG_GREEN ? HudState.TL_GREEN : HudState.TL_OFF));
+            s.carrotManTrafficState = (st == RealityViewState.SIG_LEFT_GREEN) ? HudState.TL_LEFT : HudState.TL_OFF;
+            s.trafficStopDistM = rv.nStop > 0 ? rv.stops[0] : rv.sigs[0].x;
+            s.trafficLightMs = System.currentTimeMillis();
+        }
+    }
+
+    private static void applyRvLiveToHudState(RealityViewState.RvFrame rv, HudState s, boolean b7705Fresh) {
+        long now = System.currentTimeMillis();
+        boolean wsFresh = s.commaDirectConnected;
+        if (!wsFresh) {
+            s.speedKph = Math.round(rv.vKph);
+            s.steerDeg = rv.steerDeg;
+            s.cruiseActive = rv.active;
+            s.latActive = rv.active;
+            s.longActive = rv.active;
+            if (rv.vcKph > 0f) s.cruiseKph = Math.round(rv.vcKph);
+            s.commaConnected = true;
+            s.commaLastRxMs = now;
+            float y20 = RealityViewState.evalGridY(rv.pathY, 20f);
+            float y40 = RealityViewState.evalGridY(rv.pathY, 40f);
+            s.curveC2 = Math.max(-0.008f, Math.min(0.008f, (y40 - 2f * y20) / 400f));
+        }
+        // Keep Headunit SDI enforcement limit primary; RVB1 limKph fills only when Headunit has no limit
+        if (s.sdiSpeedLimit <= 0 && rv.limKph > 0) {
+            s.sdiSpeedLimit = rv.limKph;
+        }
+        if (rv.hasEgoExt) {
+            RealityViewState.RvEgoExt ex = rv.egoExt;
+            int lb = ex.lampBits;
+            s.lampBits = lb;
+            s.hasLampBits = true;
+            s.lightSw = ex.lightSw;
+            s.brakeLamp = rv.egoBrake || (lb & RealityViewState.LAMP_BRAKE) != 0 || ex.brakePressed;
+            s.headLamp = (lb & (RealityViewState.LAMP_HEAD_LOW | RealityViewState.LAMP_HEAD_HIGH | RealityViewState.LAMP_TAIL)) != 0;
+            for (int i = 0; i < 6; i++) s.doors[i] = (ex.doorMask & (1 << i)) != 0;
+            if (ex.epb || !b7705Fresh) s.pbrake = ex.epb;
+            if (!Float.isNaN(ex.socPct)) s.socPct = ex.socPct;
+            if (!Float.isNaN(ex.hvKw)) s.totalKw = ex.hvKw;
+            if (!wsFresh) {
+                s.leftBlinker = (lb & (RealityViewState.LAMP_LEFT_BLINKER | RealityViewState.LAMP_HAZARD)) != 0;
+                s.rightBlinker = (lb & (RealityViewState.LAMP_RIGHT_BLINKER | RealityViewState.LAMP_HAZARD)) != 0;
+                s.leftBlindspot = ex.bsmLeft;
+                s.rightBlindspot = ex.bsmRight;
+                if (ex.gearCode >= 1 && ex.gearCode <= 7) {
+                    s.gearPos = RealityViewState.gearCodeToString(ex.gearCode);
+                }
+                s.recordDriveSample(now, "D".equals(s.gearPos) && s.speedKph > 0 && s.speedKph <= 324);
+                if (ex.tpmsPsi[0] > 0) s.tpmsFlPsi = ex.tpmsPsi[0];
+                if (ex.tpmsPsi[1] > 0) s.tpmsFrPsi = ex.tpmsPsi[1];
+                if (ex.tpmsPsi[2] > 0) s.tpmsRlPsi = ex.tpmsPsi[2];
+                if (ex.tpmsPsi[3] > 0) s.tpmsRrPsi = ex.tpmsPsi[3];
+            }
+        }
     }
 }

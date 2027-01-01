@@ -54,10 +54,11 @@ public final class MainActivity extends Activity {
     public static final String KEY_CAR3D = "car3d_enabled";
     public static final String KEY_CAR3D_COLOR = "car3d_color";
     public static final String KEY_TRAFFIC_MODE = "traffic_mode";
-    public static final String KEY_VIRTUAL_INTERSECTION = "virtual_intersection";
     public static final String KEY_CARROT_VISION = "carrot_vision_enabled";
     public static final String KEY_CARROT_VISION_TAKEOVER = "carrot_vision_takeover";
     public static final String KEY_CARROT_VISION_AR = "carrot_vision_ar_enabled";
+    public static final String KEY_REALITY_VIEW = "reality_view_enabled";
+    public static final String KEY_RV_DEMO_SCENARIO = "rv_demo_scenario";
     public static final String KEY_AUTO_UPDATE = "auto_update";
     public static final String KEY_UPDATE_REPO = "update_repo";
     public static final String KEY_UPDATE_BRANCH = "update_branch";
@@ -77,6 +78,7 @@ public final class MainActivity extends Activity {
     private Car3dView car3dView;
     private HudOverlayView overlayView;
     private TelemetryClient telemetryClient;
+    private RealityViewClient realityViewClient;
     private CarrotVisionClient carrotVisionClient;
     private HudDebugWebServer debugWebServer;
     private AppUpdater appUpdater;
@@ -206,6 +208,8 @@ public final class MainActivity extends Activity {
         setContentView(root);
 
         telemetryClient = new TelemetryClient(this);
+        realityViewClient = new RealityViewClient();
+        hudView.setRealityViewClient(realityViewClient);
         carrotVisionClient = new CarrotVisionClient(this, prefs, carrotVisionView, status -> {
             uiHandler.post(() -> {
                 if (hudView != null && !isFinishing()) {
@@ -226,7 +230,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onApplyAppConfig(final String mode, final Integer theme, final Integer hudStyle,
                                          final Integer eqStyle, final Integer pt, final Boolean car3d, final Integer carColor,
-                                         final Boolean statusPill, final Integer trafficMode, final Boolean virtualIntersection,
+                                         final Boolean statusPill, final Integer trafficMode,
                                          final Boolean carrotVision, final Boolean carrotVisionTakeover, final Boolean carrotVisionAr) {
                 uiHandler.post(new Runnable() {
                     @Override
@@ -268,10 +272,6 @@ public final class MainActivity extends Activity {
                             ed.putInt(KEY_TRAFFIC_MODE, tm);
                             changed = true;
                         }
-                        if (virtualIntersection != null) {
-                            ed.putBoolean(KEY_VIRTUAL_INTERSECTION, virtualIntersection.booleanValue());
-                            changed = true;
-                        }
                         if (carrotVision != null) {
                             ed.putBoolean(KEY_CARROT_VISION, carrotVision.booleanValue());
                             changed = true;
@@ -288,6 +288,17 @@ public final class MainActivity extends Activity {
                         if (hudView != null) hudView.setManualMode(manualModeActive);
                         applyConfigToRuntime();
                     }
+                });
+            }
+
+            @Override
+            public void onApplyRealityView(final Boolean enabled, final Integer scenario) {
+                uiHandler.post(() -> {
+                    SharedPreferences.Editor ed = prefs.edit();
+                    if (enabled != null) ed.putBoolean(KEY_REALITY_VIEW, enabled.booleanValue());
+                    if (scenario != null) ed.putInt(KEY_RV_DEMO_SCENARIO, scenario.intValue());
+                    ed.apply();
+                    applyConfigToRuntime();
                 });
             }
 
@@ -348,10 +359,14 @@ public final class MainActivity extends Activity {
                     app.put("statusPill", prefs.getBoolean(KEY_STATUS_PILL, true));
                     int tm = prefs.getInt(KEY_TRAFFIC_MODE, HudState.TRAFFIC_CLEAN);
                     app.put("trafficMode", tm == HudState.TRAFFIC_WIDE ? "wide" : "clean");
-                    app.put("virtualIntersection", prefs.getBoolean(KEY_VIRTUAL_INTERSECTION, true));
                     app.put("carrotVision", prefs.getBoolean(KEY_CARROT_VISION, false));
                     app.put("carrotVisionTakeover", prefs.getBoolean(KEY_CARROT_VISION_TAKEOVER, false));
                     app.put("carrotVisionAr", prefs.getBoolean(KEY_CARROT_VISION_AR, true));
+                    app.put("realityView", prefs.getBoolean(KEY_REALITY_VIEW, true));
+                    app.put("rvScenario", prefs.getInt(KEY_RV_DEMO_SCENARIO, 3));
+                    if (realityViewClient != null) {
+                        app.put("realityViewStatus", realityViewClient.getStatusText());
+                    }
                     if (carrotVisionClient != null) {
                         CarrotVisionClient.Status cvSt = carrotVisionClient.getStatus();
                         app.put("carrotVisionLive", cvSt.live);
@@ -398,6 +413,7 @@ public final class MainActivity extends Activity {
         hudView.setManualStateProvider(debugWebServer::buildManualSnapshot);
         applyConfigToRuntime();
         telemetryClient.start();
+        realityViewClient.start();
         debugWebServer.start();
         applyImmersiveUi();
         uiHandler.postDelayed(autoUpdateRunnable, AUTO_UPDATE_INITIAL_DELAY_MS);
@@ -496,10 +512,6 @@ public final class MainActivity extends Activity {
             ed.putInt(KEY_EQ_STYLE, HudState.parseEqStyle(eqStyleStr));
             changed = true;
         }
-        if (intent.hasExtra("virtual_intersection")) {
-            ed.putBoolean(KEY_VIRTUAL_INTERSECTION, intent.getBooleanExtra("virtual_intersection", true));
-            changed = true;
-        }
         if (intent.hasExtra("carrot_vision")) {
             ed.putBoolean(KEY_CARROT_VISION, intent.getBooleanExtra("carrot_vision", false));
             changed = true;
@@ -510,6 +522,14 @@ public final class MainActivity extends Activity {
         }
         if (intent.hasExtra("carrot_vision_ar")) {
             ed.putBoolean(KEY_CARROT_VISION_AR, intent.getBooleanExtra("carrot_vision_ar", true));
+            changed = true;
+        }
+        if (intent.hasExtra("reality_view")) {
+            ed.putBoolean(KEY_REALITY_VIEW, intent.getBooleanExtra("reality_view", true));
+            changed = true;
+        }
+        if (intent.hasExtra("rv_scenario")) {
+            ed.putInt(KEY_RV_DEMO_SCENARIO, intent.getIntExtra("rv_scenario", 3));
             changed = true;
         }
         if (changed) ed.apply();
@@ -527,10 +547,11 @@ public final class MainActivity extends Activity {
         boolean car3d = prefs.getBoolean(KEY_CAR3D, true);
         int carColor = prefs.getInt(KEY_CAR3D_COLOR, 0);
         int trafficMode = prefs.getInt(KEY_TRAFFIC_MODE, HudState.TRAFFIC_CLEAN);
-        boolean virtualIntersection = prefs.getBoolean(KEY_VIRTUAL_INTERSECTION, true);
         boolean carrotVision = prefs.getBoolean(KEY_CARROT_VISION, false);
         boolean carrotVisionTakeover = prefs.getBoolean(KEY_CARROT_VISION_TAKEOVER, false);
         boolean carrotVisionAr = prefs.getBoolean(KEY_CARROT_VISION_AR, true);
+        boolean realityView = prefs.getBoolean(KEY_REALITY_VIEW, true);
+        int rvScenario = prefs.getInt(KEY_RV_DEMO_SCENARIO, 3);
         if (overlayView != null) {
             overlayView.setCarrotVisionArEnabled(carrotVisionAr);
         }
@@ -543,7 +564,7 @@ public final class MainActivity extends Activity {
             hudView.configure(demo, parked, theme, pt, standby, pill, car3d, carColor, trafficMode);
             hudView.setHudStyle(hudStyle);
             hudView.setEqStyle(eqStyle);
-            hudView.setVirtualIntersectionEnabled(virtualIntersection);
+            hudView.setRealityViewOptions(realityView, rvScenario);
         }
         boolean clipClassic = (hudStyle == HudState.STYLE_CLASSIC);
         if (vizBgView != null) vizBgView.setClipToOutline(clipClassic);
@@ -556,6 +577,9 @@ public final class MainActivity extends Activity {
         }
         if (telemetryClient != null) {
             telemetryClient.configure(hubIp, commaIp, commaDirect, demo);
+        }
+        if (realityViewClient != null) {
+            realityViewClient.configure(realityView, commaIp, demo || manualModeActive);
         }
         if (carrotVisionClient != null) {
             String activeComma = !commaIp.trim().isEmpty() ? commaIp.trim()
@@ -624,6 +648,9 @@ public final class MainActivity extends Activity {
         if (carrotVisionClient != null) {
             carrotVisionClient.onResume();
         }
+        if (realityViewClient != null) {
+            realityViewClient.onResume();
+        }
         if (pendingPermissionInstall && appUpdater != null) {
             File apk = appUpdater.getPendingInstallApk();
             if (apk != null && apk.isFile()) {
@@ -646,6 +673,7 @@ public final class MainActivity extends Activity {
         lastPauseUptimeMs = SystemClock.uptimeMillis();
         if (car3dView != null) car3dView.setRenderPaused(true);
         if (carrotVisionClient != null) carrotVisionClient.onPause();
+        if (realityViewClient != null) realityViewClient.onPause();
         super.onPause();
     }
 
@@ -681,6 +709,7 @@ public final class MainActivity extends Activity {
         AppUpdater.setInstallStatusListener(null);
         if (debugWebServer != null) debugWebServer.stop();
         if (carrotVisionClient != null) carrotVisionClient.release();
+        if (realityViewClient != null) realityViewClient.stop();
         if (telemetryClient != null) telemetryClient.stop();
         super.onDestroy();
     }
@@ -888,6 +917,11 @@ public final class MainActivity extends Activity {
                 if (!st.enabled) return "꺼짐 (OFF)";
                 String b = st.badgeText();
                 return b.isEmpty() ? "대기 중" : b;
+            }
+
+            @Override
+            public String realityViewStatusText() {
+                return realityViewClient != null ? realityViewClient.getStatusText() : "미초기화";
             }
 
             @Override

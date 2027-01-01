@@ -35,6 +35,19 @@ public final class Car3dState {
     public float parkBlend;
     public boolean hasSharedCamera;
 
+    // Reality View 3D traffic objects rendered natively by Car3dView (OpenGL ES 3.0 PBR)
+    public static final int MAX_RV_OBJS = 24;
+    public int rvObjCount = 0;
+    public final int[] rvCls = new int[MAX_RV_OBJS];
+    public final float[] rvX = new float[MAX_RV_OBJS];
+    public final float[] rvY = new float[MAX_RV_OBJS];
+    public final float[] rvYaw = new float[MAX_RV_OBJS];
+    public final float[] rvW = new float[MAX_RV_OBJS];
+    public final float[] rvL = new float[MAX_RV_OBJS];
+    public final boolean[] rvBrk = new boolean[MAX_RV_OBJS];
+    public final boolean[] rvLead = new boolean[MAX_RV_OBJS];
+    public final float[] rvAlpha = new float[MAX_RV_OBJS];
+
     public void copyFrom(Car3dState s) {
         if (s == null) return;
         speedKph = s.speedKph;
@@ -70,6 +83,18 @@ public final class Car3dState {
             eyeY = s.eyeY;
             eyeZ = s.eyeZ;
             parkBlend = s.parkBlend;
+        }
+        rvObjCount = Math.max(0, Math.min(MAX_RV_OBJS, s.rvObjCount));
+        if (rvObjCount > 0) {
+            System.arraycopy(s.rvCls, 0, rvCls, 0, rvObjCount);
+            System.arraycopy(s.rvX, 0, rvX, 0, rvObjCount);
+            System.arraycopy(s.rvY, 0, rvY, 0, rvObjCount);
+            System.arraycopy(s.rvYaw, 0, rvYaw, 0, rvObjCount);
+            System.arraycopy(s.rvW, 0, rvW, 0, rvObjCount);
+            System.arraycopy(s.rvL, 0, rvL, 0, rvObjCount);
+            System.arraycopy(s.rvBrk, 0, rvBrk, 0, rvObjCount);
+            System.arraycopy(s.rvLead, 0, rvLead, 0, rvObjCount);
+            System.arraycopy(s.rvAlpha, 0, rvAlpha, 0, rvObjCount);
         }
     }
 }

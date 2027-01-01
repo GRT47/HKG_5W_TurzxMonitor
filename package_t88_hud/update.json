@@ -1,8 +1,8 @@
 {
   "package": "com.hkg.huddisplay",
-  "versionCode": 110,
-  "versionName": "1.0.10",
-  "apkUrl": "https://github.com/GRT47/HKG_5W_TurzxMonitor/releases/download/hud-v1.0.10/HkgHudDisplay.apk",
-  "sha256": "e6cb33a781fe1e756dbd712dc0a5b29c1ff479ef2f166da8b75c5ea3dcd34057",
-  "notes": "당근비전을 켜면 D단 주행 중에만 카메라와 AR이 표시됩니다. 정차·주차 시 기존 차량 화면으로 0.45초 동안 부드럽게 전환되며 영상 테두리 그라데이션을 제거했습니다. P단에서도 재생 중인 미디어의 이퀄라이저 효과가 유지됩니다."
+  "versionCode": 111,
+  "versionName": "1.0.11",
+  "apkUrl": "https://github.com/GRT47/HKG_5W_TurzxMonitor/releases/download/hud-v1.0.11/HkgHudDisplay.apk",
+  "sha256": "ff2e4341c20aaaa7f50f6fc09880b54fed1bffa46676f0ccb219500ca5ff04cf",
+  "notes": "리얼리티뷰 v1 3D 주행화면(UDP 7707 RVB1 / SSE :7001)과 OpenGL ES 3.0 PBR 유선형 주변 차량 7종 메쉬를 추가했습니다. ISO 7000 등화류 상태 표시를 속도 옆 통합 텔테일 카드로 이동하고, UDP 7705 기본 수신 구조로 전환했으며 가상 교차로 기능을 제거하고 주행화면 오버레이를 정돈했습니다. (v1.0.10의 D단 당근비전 크로스페이드 및 P단 EQ 유지 포함)"
 }

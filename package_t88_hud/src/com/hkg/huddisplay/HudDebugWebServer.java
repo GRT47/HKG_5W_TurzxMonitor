@@ -29,7 +29,8 @@ public final class HudDebugWebServer {
     public static final int PORT = 8768;
 
     public interface Listener {
-        void onApplyAppConfig(String mode, Integer theme, Integer hudStyle, Integer eqStyle, Integer pt, Boolean car3d, Integer carColor, Boolean statusPill, Integer trafficMode, Boolean virtualIntersection, Boolean carrotVision, Boolean carrotVisionTakeover, Boolean carrotVisionAr);
+        void onApplyAppConfig(String mode, Integer theme, Integer hudStyle, Integer eqStyle, Integer pt, Boolean car3d, Integer carColor, Boolean statusPill, Integer trafficMode, Boolean carrotVision, Boolean carrotVisionTakeover, Boolean carrotVisionAr);
+        default void onApplyRealityView(Boolean enabled, Integer scenario) {}
         void onManualStateUpdated();
         void onCameraPreset(String preset, float yawDeg, float pitchDeg);
         JSONObject readAppConfigJson();
@@ -229,45 +230,24 @@ public final class HudDebugWebServer {
                     s.tbtDistM = Math.max(0, Math.round(intersectionDistM));
                     s.tbtTurnInfo = 1; // TBT_LEFT
                     s.tbtTurnType = -1;
-                    s.tbtSideMask = 0;
-                    s.ehStubs = new float[]{
-                            intersectionDistM, -90f, 3f, 1f,
-                            intersectionDistM, 90f, 3f, 1f
-                    };
-                    s.ehMs = now;
                 } else if ("t_left".equals(intersectionScenario)) {
-                    // Free-drive e-Horizon only (no TBT card)
                     s.tbtDistM = 0;
                     s.tbtTurnInfo = -1;
                     s.tbtTurnType = -1;
-                    s.tbtSideMask = 0;
-                    s.ehStubs = new float[]{intersectionDistM, -90f, 3f, 0f};
-                    s.ehMs = now;
                 } else if ("t_right".equals(intersectionScenario)) {
                     s.tbtDistM = Math.max(0, Math.round(intersectionDistM));
                     s.tbtTurnInfo = 2; // TBT_RIGHT
                     s.tbtTurnType = -1;
-                    s.tbtSideMask = 0;
-                    s.ehStubs = new float[]{intersectionDistM, 90f, 3f, 0f};
-                    s.ehMs = now;
                 } else if ("fork_right".equals(intersectionScenario)) {
                     s.tbtDistM = Math.max(0, Math.round(intersectionDistM));
                     s.tbtTurnInfo = 4; // TBT_SLIGHT_RIGHT
                     s.tbtTurnType = -1;
-                    s.tbtSideMask = 0;
-                    s.ehStubs = new float[]{intersectionDistM, 34f, 2f, 0f};
-                    s.ehMs = now;
                 } else if ("roundabout".equals(intersectionScenario)) {
                     s.tbtDistM = Math.max(0, Math.round(intersectionDistM));
                     s.tbtTurnInfo = 5; // TBT_ROUNDABOUT
                     s.tbtTurnType = -1;
-                    s.tbtSideMask = 0;
-                    s.ehStubs = null;
-                    s.ehMs = 0L;
                 } else if ("off".equals(intersectionScenario)) {
                     s.tbtDistM = 0;
-                    s.ehStubs = null;
-                    s.ehMs = 0L;
                 }
             }
             if ("red".equals(trafficLightScenario)) {
@@ -466,10 +446,11 @@ public final class HudDebugWebServer {
         Integer carColor = j.has("carColor") ? Integer.valueOf(j.optInt("carColor")) : null;
         Boolean statusPill = j.has("statusPill") ? Boolean.valueOf(j.optBoolean("statusPill")) : null;
         Integer trafficMode = parseTrafficMode(j);
-        Boolean virtualIntersection = j.has("virtualIntersection") ? Boolean.valueOf(j.optBoolean("virtualIntersection")) : null;
         Boolean carrotVision = j.has("carrotVision") ? Boolean.valueOf(j.optBoolean("carrotVision")) : null;
         Boolean carrotVisionTakeover = j.has("carrotVisionTakeover") ? Boolean.valueOf(j.optBoolean("carrotVisionTakeover")) : null;
         Boolean carrotVisionAr = j.has("carrotVisionAr") ? Boolean.valueOf(j.optBoolean("carrotVisionAr")) : null;
+        Boolean realityView = j.has("realityView") ? Boolean.valueOf(j.optBoolean("realityView")) : null;
+        Integer rvScenario = j.has("rvScenario") ? Integer.valueOf(j.optInt("rvScenario")) : null;
 
         boolean simChanged = false;
         synchronized (lock) {
@@ -660,8 +641,11 @@ public final class HudDebugWebServer {
         }
 
         if (listener != null) {
-            if (mode != null || theme != null || hudStyle != null || eqStyle != null || pt != null || car3d != null || carColor != null || statusPill != null || trafficMode != null || virtualIntersection != null || carrotVision != null || carrotVisionTakeover != null || carrotVisionAr != null) {
-                listener.onApplyAppConfig(mode, theme, hudStyle, eqStyle, pt, car3d, carColor, statusPill, trafficMode, virtualIntersection, carrotVision, carrotVisionTakeover, carrotVisionAr);
+            if (mode != null || theme != null || hudStyle != null || eqStyle != null || pt != null || car3d != null || carColor != null || statusPill != null || trafficMode != null || carrotVision != null || carrotVisionTakeover != null || carrotVisionAr != null) {
+                listener.onApplyAppConfig(mode, theme, hudStyle, eqStyle, pt, car3d, carColor, statusPill, trafficMode, carrotVision, carrotVisionTakeover, carrotVisionAr);
+            }
+            if (realityView != null || rvScenario != null) {
+                listener.onApplyRealityView(realityView, rvScenario);
             }
             if (simChanged) {
                 listener.onManualStateUpdated();
@@ -673,7 +657,7 @@ public final class HudDebugWebServer {
         synchronized (lock) {
             if ("live".equals(name)) {
                 manualMode = false;
-                if (listener != null) listener.onApplyAppConfig("live", null, null, null, null, null, null, null, null, null, null, null, null);
+                if (listener != null) listener.onApplyAppConfig("live", null, null, null, null, null, null, null, null, null, null, null);
                 return;
             }
             manualMode = true;
@@ -784,7 +768,7 @@ public final class HudDebugWebServer {
                 wantTheme = Integer.valueOf(HudState.THEME_DARK);
             }
             if (listener != null) {
-                listener.onApplyAppConfig("manual", wantTheme, null, null, wantPt, null, null, null, null, null, null, null, null);
+                listener.onApplyAppConfig("manual", wantTheme, null, null, wantPt, null, null, null, null, null, null, null);
                 listener.onManualStateUpdated();
             }
         }

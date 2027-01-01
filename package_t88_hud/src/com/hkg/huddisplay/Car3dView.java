@@ -691,6 +691,7 @@ public final class Car3dView extends TextureView implements TextureView.SurfaceT
         private int bModelLoc, bVpLoc, bCamPosLoc, bBrakeLoc, bLightLoc, bBloomModeLoc, bFaceDirLoc;
 
         private int carVbo, carIbo, floorVbo, bloomVbo;
+        private final TrafficMeshLibrary trafficMeshes = new TrafficMeshLibrary();
         private float posScale = 2.5f;
         private float[][] partPivots;
         private Batch[] batches;
@@ -1068,10 +1069,12 @@ public final class Car3dView extends TextureView implements TextureView.SurfaceT
             GLES30.glEnable(GLES30.GL_BLEND);
             GLES30.glBlendFuncSeparate(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA,
                     GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA);
+            trafficMeshes.init();
             return true;
         }
 
         private void releaseGlResources() {
+            trafficMeshes.release();
             int[] b = {carVbo, carIbo, floorVbo, bloomVbo};
             GLES30.glDeleteBuffers(4, b, 0);
             if (carProgram != 0) GLES30.glDeleteProgram(carProgram);
@@ -1306,6 +1309,11 @@ public final class Car3dView extends TextureView implements TextureView.SurfaceT
             GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, 12, 0);
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4);
 
+            // Pass 1b: Ground contact shadows for surrounding Reality View 3D traffic objects
+            if (b < 0.5f && localState.rvObjCount > 0 && trafficMeshes.isReady()) {
+                trafficMeshes.drawShadows(localState, vpMat);
+            }
+
             // Pass 2: Car opaque geometry (matId != MAT_GLASS) with backface culling
             int colorIdx = Math.max(0, Math.min(BODY_COLORS_DARK.length - 1, localState.bodyColorId));
             float[] bodyRgb = localState.lightTheme ? BODY_COLORS_LIGHT[colorIdx] : BODY_COLORS_DARK[colorIdx];
@@ -1332,6 +1340,26 @@ public final class Car3dView extends TextureView implements TextureView.SurfaceT
             GLES30.glEnableVertexAttribArray(1);
 
             drawBatches(false);
+
+            // Pass 2b: Native OpenGL ES PBR sculpted surrounding traffic meshes (depth-tested with e-Niro!)
+            if (b < 0.5f && localState.rvObjCount > 0 && trafficMeshes.isReady()) {
+                trafficMeshes.drawObjects(localState, vpMat, eyeX, eyeY, eyeZ);
+                GLES30.glUseProgram(carProgram);
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, carVbo);
+                GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, carIbo);
+                GLES30.glEnableVertexAttribArray(0);
+                GLES30.glEnableVertexAttribArray(1);
+                GLES30.glUniformMatrix4fv(uVpLoc, 1, false, vpMat, 0);
+                GLES30.glUniform1f(uPosScaleLoc, posScale);
+                GLES30.glUniform3f(uCamPosLoc, eyeX, eyeY, eyeZ);
+                GLES30.glUniform3f(uBodyRgbLoc, bodyRgb[0], bodyRgb[1], bodyRgb[2]);
+                GLES30.glUniform1f(uHeadLoc, localState.headAnim);
+                GLES30.glUniform1f(uBrakeLoc, localState.brakeAnim);
+                GLES30.glUniform1f(uRevLoc, revAnim);
+                GLES30.glUniform1f(uLightLoc, lt);
+                GLES30.glUniform1f(uTurnLeftLoc, localState.turnLeftAnim);
+                GLES30.glUniform1f(uTurnRightLoc, localState.turnRightAnim);
+            }
 
             // Pass 3: Clear polycarbonate headlamp cover glass so internal optics shine through
             GLES30.glEnable(GLES30.GL_BLEND);

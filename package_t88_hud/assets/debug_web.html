@@ -189,9 +189,9 @@
           <button class="btn sm" data-val="0">2D 폴백</button>
         </div>
         <button class="btn sm" id="pillBtn" onclick="toggleBool('statusPill')">FPS 배지</button>
-        <button class="btn sm" id="virtInterBtn" onclick="toggleBool('virtualIntersection')">가상 교차로</button>
         <button class="btn sm" id="carrotVisionBtn" onclick="toggleBool('carrotVision')">당근비전</button>
         <button class="btn sm" id="carrotVisionArBtn" onclick="toggleBool('carrotVisionAr')">비전 라인·앞차</button>
+        <button class="btn sm" id="rvBtn" onclick="toggleBool('realityView')">리얼리티뷰</button>
       </div>
       <div>
         <div class="sub" style="margin-bottom:6px">3D 차체 색상</div>
@@ -705,7 +705,6 @@ function render() {
   document.querySelectorAll('#trafficModeSeg .btn').forEach(b => b.classList.toggle('active', b.dataset.val === (a.trafficMode || 'clean')));
   document.querySelectorAll('#car3dSeg .btn').forEach(b => b.classList.toggle('active', (b.dataset.val === '1') === !!a.car3d));
   document.getElementById('pillBtn').classList.toggle('active', !!a.statusPill);
-  document.getElementById('virtInterBtn').classList.toggle('active', a.virtualIntersection !== false);
   const cvBtn = document.getElementById('carrotVisionBtn');
   if (cvBtn) {
     cvBtn.classList.toggle('active', !!a.carrotVision);
@@ -714,6 +713,11 @@ function render() {
   const cvArBtn = document.getElementById('carrotVisionArBtn');
   if (cvArBtn) {
     cvArBtn.classList.toggle('active', a.carrotVisionAr !== false);
+  }
+  const rvBtn = document.getElementById('rvBtn');
+  if (rvBtn) {
+    rvBtn.classList.toggle('active', a.realityView !== false);
+    rvBtn.title = a.realityViewStatus || '';
   }
   document.querySelectorAll('#colorSwatches .swatch').forEach(el => el.classList.toggle('active', +el.dataset.col === a.carColor));
 

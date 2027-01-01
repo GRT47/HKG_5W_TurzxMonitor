@@ -37,6 +37,7 @@ public final class HudSettingsDialog {
     public interface Host {
         HudState snapshotTelemetry();
         String carrotVisionStatusText();
+        String realityViewStatusText();
         boolean isLowRamDevice();
         boolean isCurrentDefaultHome();
         void openHomeSettings();
@@ -490,16 +491,25 @@ public final class HudSettingsDialog {
         topRow.addView(trCard, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f));
 
-        // Row 2: Virtual Intersection Toggle
-        boolean virtInter = prefs.getBoolean(MainActivity.KEY_VIRTUAL_INTERSECTION, true);
-        page.addView(makeToggleRow(
-                "주행 화면 가상 교차로 표시",
-                "교차로 분기 도로 · 횡단보도 · 정지선 3D 렌더링 (OFF 시 TBT 카드는 유지)",
-                virtInter,
+        // Row 2: Reality View (UDP 7707 RVB1 / SSE :7001)
+        LinearLayout rvCard = makeSectionCard("리얼리티뷰 3D 씬 (UDP 7707 RVB1 / SSE :7001)");
+        boolean rvOn = prefs.getBoolean(MainActivity.KEY_REALITY_VIEW, true);
+        int rvSc = prefs.getInt(MainActivity.KEY_RV_DEMO_SCENARIO, 3);
+        rvCard.addView(makeToggleRow(
+                "리얼리티뷰 주행화면 사용 (기본 ON)",
+                "다차종·대향차·보행자·바닥 화살표·신호등·정지선 표시 · 상태: " + host.realityViewStatusText(),
+                rvOn,
                 checked -> {
-                    prefs.edit().putBoolean(MainActivity.KEY_VIRTUAL_INTERSECTION, checked).apply();
+                    prefs.edit().putBoolean(MainActivity.KEY_REALITY_VIEW, checked).apply();
                     host.onSettingsChanged(false);
-                }), makeRowParams(dp(7)));
+                }), makeRowParams(dp(6)));
+        int rvIdx = (rvSc == 0) ? 1 : (rvSc == 1 ? 2 : (rvSc == 2 ? 3 : (rvSc < 0 ? 4 : 0)));
+        rvCard.addView(makeSegmentedRow(new String[]{"자동순환", "교차로정지", "차선변경", "보행자/BSM", "기존데모"}, rvIdx, idx -> {
+            int val = (idx == 1) ? 0 : (idx == 2 ? 1 : (idx == 3 ? 2 : (idx == 4 ? -1 : 3)));
+            prefs.edit().putInt(MainActivity.KEY_RV_DEMO_SCENARIO, val).apply();
+            host.onSettingsChanged(false);
+        }));
+        page.addView(rvCard, makeRowParams(dp(7)));
 
         // Row 2.5: Carrot Vision (WebRTC) native road camera stream
         LinearLayout cvCard = makeSectionCard("당근비전 실시간 카메라 (WebRTC)");

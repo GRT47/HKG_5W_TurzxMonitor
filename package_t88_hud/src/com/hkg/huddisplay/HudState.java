@@ -215,6 +215,9 @@ public final class HudState {
     public boolean brakeLamp = false;
     public boolean leftBlinker = false;
     public boolean rightBlinker = false;
+    public int lampBits = 0;         // 14-bit CarrotPilot RealityViewState.LAMP_* mask
+    public boolean hasLampBits = false;
+    public int lightSw = -1;         // 0=OFF, 1=TAIL, 2=LOW, 3=AUTO
     public boolean leftBlindspot = false;
     public boolean rightBlindspot = false;
     public float tpmsFlPsi = 0f;
@@ -341,11 +344,6 @@ public final class HudState {
     public int tbtTurnType = -1;
     public int tbtTurnInfo = -1;
     public int tbtTurnKindHint = -1;
-    public int tbtSideMask = 0;
-
-    // Headunit e-Horizon [STUBInfo]/[POSInfo] geometry (stride 4: [distM, angleDeg, lanes, complexFlag])
-    public float[] ehStubs = null;
-    public long ehMs = 0L;
     public long tbtTurnTypeMs = 0L;
     public long tbtTurnInfoMs = 0L;
     public String tbtAtcType = "";
@@ -523,9 +521,6 @@ public final class HudState {
         c.tbtTurnType = tbtTurnType;
         c.tbtTurnInfo = tbtTurnInfo;
         c.tbtTurnKindHint = tbtTurnKindHint;
-        c.tbtSideMask = tbtSideMask;
-        c.ehStubs = (ehStubs != null) ? (float[]) ehStubs.clone() : null;
-        c.ehMs = ehMs;
         c.tbtTurnTypeMs = tbtTurnTypeMs;
         c.tbtTurnInfoMs = tbtTurnInfoMs;
         c.tbtAtcType = tbtAtcType;
@@ -657,8 +652,12 @@ public final class HudState {
     }
 
     /**
-     * Merges a headunit /status.json payload. When direct Comma 3X WS is fresh (< 2500 ms),
-     * real-time driving visualization fields stay driven by Comma while EV/ICE/Climate/Body/Media come from the headunit.
+     * Merges a headunit /status.json payload.
+     * Primary source split:
+     * - Headunit keeps: Climate, Media, TBT/SDI enforcement, theme/standby meta, and fields absent from UDP 7705
+     *   (BMS cell/SOH/temp/DTE/remainKwh, PDW/RCCA, ICE engine fields).
+     * - Comma UDP 7705 (+ 7707 RVB1 / :7000 WS) owns: speed, cruise, gear, steer, lamps, blinkers, BSM,
+     *   doors, parking brake, SOC, live kW, TPMS, traffic state, and driving viz.
      */
     public void mergeHeadunitJson(String json, long nowMs) throws Exception {
         JSONObject root = new JSONObject(json);
@@ -672,13 +671,12 @@ public final class HudState {
         String pt = root.optString("powertrain", "ev");
         if ("ice".equalsIgnoreCase(pt) || "ev".equalsIgnoreCase(pt)) hubPowertrain = pt.toLowerCase(Locale.US);
 
-        socPct = root.optDouble("soc", socPct);
+        // EV BMS detail fields absent from UDP 7705 (socPct & totalKw come from Comma 7705/7707)
         bmsSocPct = root.optDouble("bmsSoc", bmsSocPct);
         sohPct = root.optDouble("soh", sohPct);
         remainKwh = root.optDouble("remainKwh", remainKwh);
         dteKm = root.optInt("dteKm", dteKm);
         avgEconKmKwh = root.optDouble("avgEcon", avgEconKmKwh);
-        totalKw = root.optDouble("totalKw", totalKw);
         cellMaxV = root.optDouble("cellMaxV", cellMaxV);
         cellMinV = root.optDouble("cellMinV", cellMinV);
         cellDiffMv = root.optInt("cellDiffMv", cellDiffMv);
@@ -689,29 +687,7 @@ public final class HudState {
             hasBattTemp = false;
         }
 
-        boolean directFresh = commaDirectConnected && (nowMs - commaDirectLastRxMs < 2500L);
-        String reportedGear = directFresh ? null : root.optString("gear", null);
-        if (reportedGear != null) gearPos = reportedGear;
-
-        JSONObject tpms = root.optJSONObject("tpms");
-        if (tpms != null && !directFresh) {
-            tpmsFlPsi = (float) tpms.optDouble("fl", tpmsFlPsi);
-            tpmsFrPsi = (float) tpms.optDouble("fr", tpmsFrPsi);
-            tpmsRlPsi = (float) tpms.optDouble("rl", tpmsRlPsi);
-            tpmsRrPsi = (float) tpms.optDouble("rr", tpmsRrPsi);
-        }
-
-        JSONObject body = root.optJSONObject("body");
-        if (body != null) {
-            JSONArray dr = body.optJSONArray("doors");
-            if (dr != null) {
-                for (int i = 0; i < Math.min(6, dr.length()); i++) doors[i] = dr.optBoolean(i, false);
-            }
-            pbrake = body.optBoolean("pbrake", false);
-            headLamp = body.optBoolean("headLamp", false);
-            if (!directFresh) brakeLamp = body.optBoolean("brakeLamp", false);
-        }
-
+        // PDW / RCCA (absent from UDP 7705)
         JSONObject pdw = root.optJSONObject("pdw");
         if (pdw != null) {
             pdwActive = pdw.optBoolean("active", false);
@@ -793,107 +769,23 @@ public final class HudState {
         }
 
         JSONObject carrot = root.optJSONObject("carrot");
-        if (!directFresh && carrot == null) recordDriveSample(nowMs, false);
         if (carrot != null) {
             String cip = carrot.optString("ip", "");
             if (!cip.isEmpty()) commaIp = cip;
-            if (!directFresh) {
-                commaConnected = carrot.optBoolean("connected", false);
-                if (commaConnected) commaLastRxMs = nowMs;
-                int reportedSpeed = carrot.optInt("speedKph", Integer.MIN_VALUE);
-                if (reportedSpeed != Integer.MIN_VALUE) speedKph = reportedSpeed;
-                // Cached values can still be on the dashboard when a relay field is absent.
-                recordDriveSample(nowMs, commaConnected && "D".equals(reportedGear)
-                        && reportedSpeed > 0 && reportedSpeed <= 324); // Same 90 m/s limit as carState.
-                cruiseKph = carrot.optInt("cruiseKph", cruiseKph);
-                cruiseActive = carrot.optBoolean("active", cruiseActive);
-                latActive = carrot.optBoolean("latActive", latActive);
-                sdiType = carrot.optInt("sdiType", sdiType);
-                sdiSpeedLimit = carrot.optInt("sdiSpeedLimit", sdiSpeedLimit);
-                sdiDistM = carrot.optInt("sdiDistM", sdiDistM);
-                tbtDistM = carrot.optInt("tbtDistM", tbtDistM);
-                tbtDistNextM = carrot.optInt("tbtDistNextM", tbtDistNextM);
-                tbtTurnType = carrot.optInt("tbtTurnType", tbtTurnType);
-                tbtTurnInfo = carrot.optInt("tbtTurnInfo", tbtTurnInfo);
-                tbtTurnKindHint = carrot.optInt("tbtTurnKind", tbtTurnKindHint);
-                tbtRoad = carrot.optString("tbtRoad", "");
-                steerDeg = (float) carrot.optDouble("steerDeg", steerDeg);
-                leadDistM = (float) carrot.optDouble("leadDistM", leadDistM);
-                leadYRightM = (float) carrot.optDouble("leadY", leadYRightM);
-                leadAccelMps2 = (float) carrot.optDouble("leadAccel", leadAccelMps2);
-                hasLead = carrot.optBoolean("hasLead", hasLead);
-                laneConfPct = (float) carrot.optDouble("laneConf", laneConfPct);
-                curveC2 = (float) carrot.optDouble("curve", curveC2);
-                leftBlinker = carrot.optBoolean("leftBlinker", false);
-                rightBlinker = carrot.optBoolean("rightBlinker", false);
-                leftBlindspot = carrot.optBoolean("leftBlindspot", false);
-                rightBlindspot = carrot.optBoolean("rightBlindspot", false);
-                int tf = carrot.optInt("trafficState", trafficState);
-                if (tf >= TL_OFF && tf <= TL_LEFT) {
-                    trafficState = tf;
-                    if (commaConnected) trafficLightMs = nowMs;
-                }
-                if (carrot.has("longXState")) {
-                    longXState = carrot.optInt("longXState", longXState);
-                }
-                if (carrot.has("trafficStopDistM")) {
-                    trafficStopDistM = (float) carrot.optDouble("trafficStopDistM", trafficStopDistM);
-                }
-
-                JSONArray trArr = carrot.optJSONArray("traffic");
-                if (trArr != null) {
-                    int n = trArr.length();
-                    float[] parsed = new float[n * 4];
-                    for (int i = 0; i < n; i++) {
-                        JSONArray row = trArr.optJSONArray(i);
-                        if (row != null && row.length() >= 4) {
-                            parsed[i * 4] = (float) row.optDouble(0, 0.0);
-                            parsed[i * 4 + 1] = (float) row.optDouble(1, 0.0);
-                            parsed[i * 4 + 2] = (float) row.optDouble(2, 0.0);
-                            parsed[i * 4 + 3] = (float) row.optDouble(3, 0.0);
-                        }
-                    }
-                    trafficLeads = parsed;
-                    trafficMs = nowMs;
-                }
-            }
-        }
-
-        JSONObject eh = root.optJSONObject("ehorizon");
-        if (eh != null) {
-            tbtSideMask = eh.optInt("tbtSideMask", 0);
-            JSONArray stubsArr = eh.optJSONArray("stubs");
-            boolean fresh = eh.optBoolean("fresh", stubsArr != null && stubsArr.length() > 0);
-            if (fresh && stubsArr != null && stubsArr.length() > 0) {
-                int n = Math.min(8, stubsArr.length());
-                float[] parsed = new float[n * 4];
-                int outN = 0;
-                for (int i = 0; i < n; i++) {
-                    JSONObject st = stubsArr.optJSONObject(i);
-                    if (st == null) continue;
-                    parsed[outN * 4] = (float) st.optDouble("distM", 0.0);
-                    parsed[outN * 4 + 1] = (float) st.optDouble("angleDeg", 0.0);
-                    parsed[outN * 4 + 2] = (float) st.optDouble("lanes", 2.0);
-                    parsed[outN * 4 + 3] = st.optBoolean("complex", false) ? 1f : 0f;
-                    outN++;
-                }
-                if (outN > 0) {
-                    if (outN < n) {
-                        float[] trimmed = new float[outN * 4];
-                        System.arraycopy(parsed, 0, trimmed, 0, outN * 4);
-                        ehStubs = trimmed;
-                    } else {
-                        ehStubs = parsed;
-                    }
-                    ehMs = nowMs;
-                } else {
-                    ehStubs = null;
-                    ehMs = 0L;
-                }
-            } else {
-                ehStubs = null;
-                ehMs = 0L;
-            }
+            // TBT & SDI enforcement always remain Headunit-owned
+            sdiType = carrot.optInt("sdiType", sdiType);
+            sdiSpeedLimit = carrot.optInt("sdiSpeedLimit", sdiSpeedLimit);
+            sdiDistM = carrot.optInt("sdiDistM", sdiDistM);
+            tbtDistM = carrot.optInt("tbtDistM", tbtDistM);
+            tbtDistNextM = carrot.optInt("tbtDistNextM", tbtDistNextM);
+            int newTt = carrot.optInt("tbtTurnType", tbtTurnType);
+            if (newTt != tbtTurnType && newTt >= 0) tbtTurnTypeMs = nowMs;
+            tbtTurnType = newTt;
+            int newTi = carrot.optInt("tbtTurnInfo", tbtTurnInfo);
+            if (newTi != tbtTurnInfo && newTi >= 0) tbtTurnInfoMs = nowMs;
+            tbtTurnInfo = newTi;
+            tbtTurnKindHint = carrot.optInt("tbtTurnKind", tbtTurnKindHint);
+            tbtRoad = carrot.optString("tbtRoad", "");
         }
     }
 

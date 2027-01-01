@@ -652,15 +652,20 @@ public final class TelemetryClient {
                 int xSpdDist = bb.getInt(base + 24);
                 int xTurnInfo = bb.getInt(base + 32);
                 int xDistToTurn = bb.getInt(base + 36);
-                target.sdiType = xSpdType;
-                target.sdiSpeedLimit = xSpdLimit > 0 ? xSpdLimit : Math.max(0, roadLimitSpeed);
-                target.sdiDistM = Math.max(0, xSpdDist);
-                target.tbtTurnInfo = xTurnInfo;
-                if (xTurnInfo >= 0) target.tbtTurnInfoMs = nowMs;
-                if (xDistToTurn >= 0) target.tbtDistM = xDistToTurn;
-                if (xDistToTurn == 0) {
-                    target.tbtTurnInfo = -1;
-                    target.tbtTurnType = -1;
+                // TBT & SDI enforcement stay Headunit-owned when Headunit is connected
+                if (!target.hubConnected) {
+                    target.sdiType = xSpdType;
+                    target.sdiSpeedLimit = xSpdLimit > 0 ? xSpdLimit : Math.max(0, roadLimitSpeed);
+                    target.sdiDistM = Math.max(0, xSpdDist);
+                    target.tbtTurnInfo = xTurnInfo;
+                    if (xTurnInfo >= 0) target.tbtTurnInfoMs = nowMs;
+                    if (xDistToTurn >= 0) target.tbtDistM = xDistToTurn;
+                    if (xDistToTurn == 0) {
+                        target.tbtTurnInfo = -1;
+                        target.tbtTurnType = -1;
+                    }
+                } else if (target.sdiSpeedLimit <= 0 && roadLimitSpeed > 0) {
+                    target.sdiSpeedLimit = roadLimitSpeed;
                 }
                 int p = base + 44, end = base + len;
                 for (int idx = 0; idx < 3 && p + 2 <= end; idx++) {
@@ -668,8 +673,10 @@ public final class TelemetryClient {
                     p += 2;
                     if (p + sLen > end) break;
                     String txt = sLen > 0 ? new String(buf, p, sLen, StandardCharsets.UTF_8).trim() : "";
-                    if (idx == 0) target.tbtAtcType = txt;
-                    else if (!txt.isEmpty()) target.tbtRoad = txt;
+                    if (!target.hubConnected) {
+                        if (idx == 0) target.tbtAtcType = txt;
+                        else if (!txt.isEmpty()) target.tbtRoad = txt;
+                    }
                     p += sLen;
                 }
                 if (p + 24 <= end) {

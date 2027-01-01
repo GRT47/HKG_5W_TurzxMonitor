@@ -396,7 +396,13 @@ def build(install: bool = False, version: str | None = None, version_code: int |
         check=True,
     )
 
-    class_files = sorted(str(p) for p in CLASSES_DIR.rglob("*.class"))
+    class_files = sorted(CLASSES_DIR.rglob("*.class"))
+    app_classes_jar = BUILD_DIR / "app-classes.jar"
+    if app_classes_jar.exists():
+        app_classes_jar.unlink()
+    with zipfile.ZipFile(app_classes_jar, "w", compression=zipfile.ZIP_STORED) as zf:
+        for cf in class_files:
+            zf.write(cf, arcname=cf.relative_to(CLASSES_DIR).as_posix())
     subprocess.run(
         [
             d8,
@@ -406,7 +412,7 @@ def build(install: bool = False, version: str | None = None, version_code: int |
             str(android_jar),
             "--output",
             str(DEX_DIR),
-            *class_files,
+            str(app_classes_jar),
             str(webrtc_jar),
         ],
         check=True,
